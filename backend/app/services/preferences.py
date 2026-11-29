@@ -31,10 +31,14 @@ def _path() -> Path:
     return p
 
 
+_SAVE_LOCK = threading.RLock()
+
+
 def _invalidate_cache() -> None:
     global _cache, _cache_sig
-    _cache = None
-    _cache_sig = None
+    with _SAVE_LOCK:
+        _cache = None
+        _cache_sig = None
 
 
 def data_source_stamp() -> tuple:
@@ -43,6 +47,9 @@ def data_source_stamp() -> tuple:
 
     data = load()
     data.pop("last_fetch_ms", None)
+    data.pop("chart_indicators", None)
+    data.pop("stock_preview_daily_bars", None)
+    data.pop("stock_info_bar_layout", None)
     result = [hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False).encode()).hexdigest()]
     for name in ("secrets.json",):
         path = settings.data_dir / "user_data" / name
@@ -55,28 +62,30 @@ def data_source_stamp() -> tuple:
 
 
 def load() -> dict:
-    """读取 preferences.json (带 mtime 签名缓存)。返回深拷贝, 调用方可自由修改。"""
+    """读取 preferences.json (带 mtime 签名缓存)。返回深拷贝, 调用方可自由修改。
+
+    整段读盘纳入 _SAVE_LOCK: 既消除 _cache 读写 TOCTOU, 也防止 Windows 下并发
+    save() 的 os.replace 因读句柄未关闭触发 PermissionError (WinError 5/32)。
+    """
     global _cache, _cache_sig
-    p = _path()
-    try:
-        sig = (p.stat().st_mtime_ns, p.stat().st_size)
-    except OSError:
-        return {}
-    if _cache is not None and sig == _cache_sig:
-        return copy.deepcopy(_cache)
-    try:
-        data = json.loads(p.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return {}
-    except Exception as e:
-        logger.warning("preferences.json malformed: %s", e)
-        return {}
-    _cache = data
-    _cache_sig = sig
-    return copy.deepcopy(_cache)
-
-
-_SAVE_LOCK = threading.RLock()
+    with _SAVE_LOCK:
+        p = _path()
+        try:
+            sig = (p.stat().st_mtime_ns, p.stat().st_size)
+        except OSError:
+            return {}
+        if _cache is not None and sig == _cache_sig:
+            return copy.deepcopy(_cache)
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {}
+        except Exception as e:
+            logger.warning("preferences.json malformed: %s", e)
+            return {}
+        _cache = data
+        _cache_sig = sig
+        return copy.deepcopy(data)
 
 
 @contextmanager
@@ -127,6 +136,18 @@ def set_realtime_quote_interval(interval: float) -> float:
 
 def get_minute_sync_enabled() -> bool:
     return load().get("minute_sync_enabled", False)
+
+
+STOCK_PREVIEW_DAILY_BARS_MAX = 2**53 - 1  # JavaScript 安全整数上限
+
+
+def valid_stock_preview_daily_bars(value: object) -> bool:
+    return type(value) is int and 1 <= value <= STOCK_PREVIEW_DAILY_BARS_MAX
+
+
+def get_stock_preview_daily_bars() -> int:
+    value = load().get("stock_preview_daily_bars")
+    return value if valid_stock_preview_daily_bars(value) else 60
 
 
 def get_minute_intraday_refresh() -> bool:
@@ -378,20 +399,30 @@ def _validated_provider(raw: str, pref_key: str) -> str:
     return "tickflow"
 
 
+def configured_daily_data_provider() -> str:
+    """Return the explicit selection before the legacy availability fallback."""
+    return str(load().get("daily_data_provider", "tickflow") or "tickflow").lower()
+
+
 def get_daily_data_provider() -> str:
-    provider = str(load().get("daily_data_provider", "tickflow") or "tickflow").lower()
-    return _validated_provider(provider, "daily_data_provider")
+    return _validated_provider(configured_daily_data_provider(), "daily_data_provider")
 
 
 def get_adj_factor_provider() -> str:
     # 「跟随日K」(same_as_daily) 特殊值已下线: 存量配置里的旧值按非法值回退 tickflow
-    provider = str(load().get("adj_factor_provider", "tickflow") or "tickflow").lower()
-    return _validated_provider(provider, "adj_factor_provider")
+    return _validated_provider(configured_adj_factor_provider(), "adj_factor_provider")
+
+
+def configured_adj_factor_provider() -> str:
+    return str(load().get("adj_factor_provider", "tickflow") or "tickflow").lower()
+
+
+def configured_minute_data_provider() -> str:
+    return str(load().get("minute_data_provider", "tickflow") or "tickflow").lower()
 
 
 def get_minute_data_provider() -> str:
-    provider = str(load().get("minute_data_provider", "tickflow") or "tickflow").lower()
-    return _validated_provider(provider, "minute_data_provider")
+    return _validated_provider(configured_minute_data_provider(), "minute_data_provider")
 
 
 def get_full_minute_data_provider() -> str:
