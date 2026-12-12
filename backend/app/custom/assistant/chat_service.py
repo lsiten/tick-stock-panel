@@ -23,8 +23,9 @@ from app.custom.assistant import actions as assistant_actions
 from app.custom.assistant import tools as assistant_tools
 from app.custom.assistant.codex import stream_codex_round
 from app.custom.assistant.pi import stream_pi_round
-from app.custom.assistant.prompt import build_system_prompt
+from app.custom.assistant.prompt import build_system_prompt, page_context_data
 from app.custom.assistant.streaming import stream_openai_round  # noqa: F401 — legacy test seam
+from app.custom.assistant.tool_details import describe_tools, model_tool_schemas
 from app.services.ai_provider import (
     ai_configured,
     current_ai_context_window,
@@ -197,11 +198,13 @@ async def chat_stream(
     if was_truncated:
         yield _line({"type": "notice", "message": f"对话较长, 已仅保留最近 {_MAX_HISTORY_MESSAGES // 2} 轮作为上下文。"})
 
-    req_messages: list[dict[str, Any]] = [
-        {"role": "system", "content": build_system_prompt(context)},
-        *truncated,
-    ]
-    schemas = assistant_tools.build_tool_schemas()
+    req_messages: list[dict[str, Any]] = [{"role": "system", "content": build_system_prompt()}]
+    if page_data := page_context_data(context):
+        req_messages.append({"role": "user", "content": page_data})
+    req_messages.extend(truncated)
+    full_schemas = assistant_tools.build_tool_schemas()
+    schemas = model_tool_schemas(full_schemas)
+    schema_message = {"content": json.dumps(schemas, ensure_ascii=False)}
     tool_ctx = assistant_tools.ToolContext.build(
         repo=repo,
         quote_service=quote_service,
@@ -264,7 +267,11 @@ async def chat_stream(
                     "elapsed_ms": int((time.monotonic() - started) * 1000),
                 })
                 return result
-        result = await assistant_tools.execute_assistant_tool(name, args, tool_ctx)
+        result = (
+            describe_tools(args, full_schemas)
+            if name == "describe_tools"
+            else await assistant_tools.execute_assistant_tool(name, args, tool_ctx)
+        )
         elapsed_ms = int((time.monotonic() - started) * 1000)
         event = {
             "type": "tool_result",
@@ -288,7 +295,7 @@ async def chat_stream(
             tool_rounds = 0
             round_checkpoint = _round_checkpoint()
             while True:
-                _guard_input_budget(req_messages)
+                _guard_input_budget([*req_messages, schema_message])
                 round_text: list[str] = []
                 tool_calls: list[dict[str, Any]] = []
                 reasoning_content: str | None = None

@@ -30,6 +30,7 @@ class AssistantChannelRuntime:
         self._tasks: dict[str, asyncio.Task] = {}
         self._histories: dict[tuple[str, str], list[dict[str, str]]] = defaultdict(list)
         self._targets: dict[str, set[str]] = defaultdict(set)
+        self._feishu_private_chats: dict[str, set[str]] = defaultdict(set)
         self._loop: asyncio.AbstractEventLoop | None = None
         self._stopped = False
 
@@ -64,6 +65,9 @@ class AssistantChannelRuntime:
 
     def has_targets(self, platform: str) -> bool:
         return bool(self._targets.get(platform))
+
+    def feishu_private_chats(self, app_id: str) -> tuple[str, ...]:
+        return tuple(self._feishu_private_chats.get(app_id, ()))
 
     async def refresh(self) -> None:
         await self.stop()
@@ -213,6 +217,8 @@ class AssistantChannelRuntime:
                             continue
                         logger.info("Feishu assistant received a message chat_id=%s", event["chat_id"])
                         self._targets["feishu"].add(event["chat_id"])
+                        if event["chat_type"] == "p2p":
+                            self._feishu_private_chats[app_id].add(event["chat_id"])
                         asyncio.create_task(
                             self._handle_feishu_message(event),
                             name="assistant-feishu-message",
@@ -362,7 +368,7 @@ class AssistantChannelRuntime:
         async with httpx.AsyncClient(timeout=15) as client:
             await client.post("https://slack.com/api/chat.postMessage", headers={"Authorization": f"Bearer {token}"}, json=payload)
 
-    async def feishu_send(self, chat_id: str, text: str) -> None:
+    async def feishu_send(self, chat_id: str, text: str, *, dedup_key: str | None = None) -> None:
         values = _required_values("feishu")
         async with httpx.AsyncClient(timeout=15) as client:
             token_resp = await client.post(
@@ -377,7 +383,11 @@ class AssistantChannelRuntime:
             response = await client.post(
                 "https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type=chat_id",
                 headers={"Authorization": f"Bearer {token}"},
-                json={"receive_id": chat_id, "msg_type": "text", "content": json.dumps({"text": text[:30000]}, ensure_ascii=False)},
+                json={
+                    "receive_id": chat_id, "msg_type": "text",
+                    "content": json.dumps({"text": text[:30000]}, ensure_ascii=False),
+                    **({"uuid": dedup_key} if dedup_key else {}),
+                },
             )
             response.raise_for_status()
             result = response.json()
@@ -553,6 +563,9 @@ def _decode_feishu_message(payload: bytes) -> dict[str, str] | None:
         sender_id = str(((event.get("sender") or {}).get("sender_id") or {}).get("open_id") or "")
         if not chat_id or not text or message_type not in {"text", "post"}:
             return None
-        return {"chat_id": chat_id, "text": text, "sender_id": sender_id}
+        return {
+            "chat_id": chat_id, "text": text, "sender_id": sender_id,
+            "chat_type": str(message.get("chat_type") or ""),
+        }
     except (TypeError, json.JSONDecodeError):
         return None

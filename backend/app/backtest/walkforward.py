@@ -13,6 +13,7 @@ import time
 from bisect import bisect_left
 from dataclasses import dataclass, field
 from datetime import date, timedelta
+from itertools import pairwise
 
 from app.backtest.guards import trades_ok
 
@@ -46,11 +47,11 @@ def generate_folds(
     i = 0
     train_start = start
     while True:
-        train_end = train_start + timedelta(days=train_days)
+        train_end = train_start + timedelta(days=train_days - 1)
         # 测试区间从训练末日的次日开始: 回测区间是闭区间, 若 test_start==train_end 则
         # 该日 K 线同时进训练优化与 OOS 首日, 构成前视泄漏。后移一天隔断。
         test_start = train_end + timedelta(days=1)
-        test_end = test_start + timedelta(days=test_days)
+        test_end = test_start + timedelta(days=test_days - 1)
         if test_end > end:
             break
         folds.append(Fold(i, train_start, train_end, test_start, test_end))
@@ -60,7 +61,7 @@ def generate_folds(
     if not folds:
         raise ValueError(
             f"数据区间不足以切出至少一折 (需 train+test={train_days + test_days}天, "
-            f"实有 {(end - start).days}天)"
+            f"实有 {(end - start).days + 1}天)"
         )
     return folds
 
@@ -93,15 +94,20 @@ def aggregate_oos(fold_records: list[dict], objective: str, direction: str = "ma
             "oos_equity_curve": [],
         }
 
+    overlap = any(
+        following.get("test_start") and str(previous["test_end"]) >= str(following["test_start"])
+        for previous, following in pairwise(fold_records)
+    )
     equity = 1.0
     curve: list[dict] = []
     n_positive = 0
     for f in fold_records:
         r = float(f["oos_stats"].get("total_return", 0.0) or 0.0)
-        equity *= (1 + r)
+        if not overlap:
+            equity *= 1 + r
+            curve.append({"fold": f["index"], "date": str(f["test_end"]), "value": round(equity, 4)})
         if r > 0:
             n_positive += 1
-        curve.append({"fold": f["index"], "date": str(f["test_end"]), "value": round(equity, 4)})
 
     is_vals = [f["is_score"] for f in fold_records if f["is_score"] is not None]
     oos_vals = [f["oos_objective"] for f in fold_records if f["oos_objective"] is not None]
@@ -114,7 +120,8 @@ def aggregate_oos(fold_records: list[dict], objective: str, direction: str = "ma
 
     return {
         "n_folds": n,
-        "compounded_oos_return": round(equity - 1.0, 4),
+        "compounded_oos_return": None if overlap else round(equity - 1.0, 4),
+        "oos_overlap": overlap,
         "avg_is_objective": avg_is,
         "avg_oos_objective": avg_oos,
         "degradation": degradation,
@@ -360,6 +367,14 @@ class WalkForwardService:
                 progress_cb({"type": "walkforward_progress", "done": done, "total": n_total, "fold": f.index})
 
         summary = aggregate_oos(valid_records, cfg.objective, direction)
+        if valid_records and not summary["oos_overlap"] and (
+            skipped or cfg.step_days > cfg.test_days or cfg.backtest_kwargs.get("mode") == "full"
+            or done < n_total
+        ):
+            summary.update(
+                compounded_oos_return=None, oos_equity_curve=[],
+                oos_path_reason="存在未覆盖区间，或成交可能超出测试窗口，仅展示逐折结果。",
+            )
 
         shared_matrix_bytes = (
             shared_prepared.market_data.nbytes if shared_prepared is not None else 0

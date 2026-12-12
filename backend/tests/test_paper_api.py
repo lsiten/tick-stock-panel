@@ -13,6 +13,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.api.paper import router
+from app.strategy import paper
 
 
 @pytest.fixture
@@ -94,6 +95,40 @@ def test_order_create_list_cancel_flow(client: TestClient):
     assert r.status_code == 200 and r.json()["order"]["status"] == "cancelled"
     # 已撤不可再撤
     assert client.delete(f"/api/paper/orders/{order['id']}").status_code == 400
+
+
+def test_cancel_recovers_committed_trade_after_interrupted_settlement(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    created = client.post(
+        "/api/paper/account", json={"initial_cash": 10_000, "slippage_bps": 0}
+    )
+    assert created.status_code == 200
+    symbol = "600519.SH"
+    order = client.post(
+        "/api/paper/orders",
+        json={"symbol": symbol, "side": "buy", "qty": 100, "ref_price": 10.0},
+    ).json()["order"]
+    append_fill = paper._append_fill
+
+    def interrupt(*args):
+        append_fill(*args)
+        raise OSError("账务更新中断")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(paper, "_append_fill", interrupt)
+        with pytest.raises(OSError, match="账务更新中断"):
+            paper.evaluate_intraday(tmp_path, {symbol: 10.0})
+
+    cancelled = client.delete(f"/api/paper/orders/{order['id']}")
+    assert cancelled.status_code == 400
+    stored = client.get("/api/paper/orders").json()["orders"][0]
+    assert stored["status"] == "filled"
+    account = client.get("/api/paper/overview").json()
+    assert account["cash"] == 8995
+    assert [(row["symbol"], row["qty"]) for row in account["holdings"]] == [(symbol, 100)]
+    fills = client.get("/api/paper/trades").json()["fills"]
+    assert [fill["order_id"] for fill in fills] == [order["id"]]
 
 
 def test_order_amount_mode_auto_converts(client: TestClient):

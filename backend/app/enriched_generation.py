@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import shutil
 import threading
 import time
 import uuid
@@ -66,6 +68,63 @@ def _write_marker(path: Path, payload: dict[str, Any]) -> None:
         _fsync_directory(path.parent)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def _undo_directory(marker: Path, publication_id: str) -> Path:
+    return marker.with_name(f"{marker.name}.undo-{publication_id}")
+
+
+def _copy_partition(source: Path, destination: Path) -> None:
+    try:
+        os.link(source, destination)
+    except OSError:
+        with source.open("rb") as original, destination.open("xb") as copy:
+            shutil.copyfileobj(original, copy)
+            copy.flush()
+            os.fsync(copy.fileno())
+    _fsync_directory(destination.parent)
+
+
+def _rollback_publication(marker: Path, payload: dict[str, Any], *, rebuild: bool = False) -> bool:
+    """Restore original partitions before allowing readers or a replacement writer."""
+    publication_id = payload.get("publication_id")
+    if not isinstance(publication_id, str) or not publication_id.replace("-", "").isalnum():
+        raise EnrichedGenerationUnavailableError("invalid enriched publication identity")
+    journal = _undo_directory(marker, publication_id)
+    if payload.get("undo_version") != 1:
+        directory = "kline_etf_enriched" if "etf" in marker.name else "kline_daily_enriched"
+        if any((marker.parent / directory).rglob("*.parquet")):
+            if not rebuild:
+                raise EnrichedGenerationUnavailableError("未完成的旧版指标发布缺少恢复记录，请重建指标")
+            return False
+        return True
+    try:
+        if not journal.is_dir():
+            raise ValueError("publication journal is missing")
+        for entry in journal.glob("*.json"):
+            record = json.loads(entry.read_text(encoding="utf-8"))
+            target = (marker.parent / record["path"]).resolve()
+            if not target.is_relative_to(marker.parent.resolve()):
+                raise ValueError("partition outside data directory")
+            if record["existed"]:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.rollback")
+                try:
+                    _copy_partition(entry.with_suffix(".bak"), temporary)
+                    os.replace(temporary, target)
+                finally:
+                    temporary.unlink(missing_ok=True)
+            else:
+                target.unlink(missing_ok=True)
+            if target.parent.exists():
+                _fsync_directory(target.parent)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise EnrichedGenerationUnavailableError("无法恢复上一个完整指标快照") from exc
+    if payload.get("rebuilding_untracked"):
+        if not rebuild:
+            raise EnrichedGenerationUnavailableError("旧版指标发布尚未完整重建，请再次重建指标")
+        return False
+    return True
 
 
 def _unlock_file(stream: BinaryIO) -> None:
@@ -233,12 +292,10 @@ def get_enriched_generation_snapshot(
             raise EnrichedGenerationUnavailableError(
                 "enriched data is being published; retry after the update finishes"
             )
-        # 属主已死的 publishing 标记永远不会 commit, 读取方持续失败直到某个
-        # 写入方碰巧接管 (dev 热重载杀掉发布进程即产生这种孤儿)。恢复为 ready
-        # 并换新 generation: 磁盘可能残留部分替换的文件, 新 generation 让按代
-        # 缓存全部失效, 避免把混合状态混入旧快照 —— 与写入方 recover 接管同语义。
+        _rollback_publication(path, payload)
         generation = uuid.uuid4().hex
         _write_marker(path, _ready_payload(generation))
+        shutil.rmtree(_undo_directory(path, payload["publication_id"]), ignore_errors=True)
         return EnrichedGenerationSnapshot(generation, generation)
 
 
@@ -316,6 +373,7 @@ class EnrichedPublication:
         recover: bool = False,
         claim_wait_s: float = 0.0,
         purpose: str | None = None,
+        rebuild: bool = False,
     ) -> None:
         self.data_dir = Path(data_dir)
         self.asset_type = asset_type
@@ -323,9 +381,10 @@ class EnrichedPublication:
         self.claim_wait_s = max(0.0, float(claim_wait_s))
         # 有边界的局部重算只接管同类中断, 不替其他发布错误地恢复 ready。
         self.purpose = purpose
+        self.rebuild = rebuild
+        self._base_recoverable = True
         self._publishing = False
         self._changed = False
-        self._base_generation: str | None = None
         self._base_snapshot: EnrichedGenerationSnapshot | None = None
         self._changed_from: date | None = None
         self._range_known = True
@@ -359,11 +418,40 @@ class EnrichedPublication:
     def begin(self) -> None:
         self._locked_claim(lambda: None)
 
-    def mark_changed(self) -> None:
-        if not self._publishing:
-            raise RuntimeError("enriched publication has not started")
-        self._changed = True
-        self._range_known = False
+    def _record_undo(self, target: Path) -> None:
+        marker = _marker_path(self.data_dir, self.asset_type)
+        relative = target.resolve().relative_to(marker.parent.resolve()).as_posix()
+        journal = _undo_directory(marker, self._publication_id)
+        try:
+            journal.mkdir()
+        except FileExistsError:
+            pass
+        else:
+            _fsync_directory(journal.parent)
+        key = hashlib.sha256(relative.encode()).hexdigest()
+        entry = journal / f"{key}.json"
+        if entry.exists():
+            return
+        backup = entry.with_suffix(".bak")
+        backup.unlink(missing_ok=True)
+        existed = target.exists()
+        if existed:
+            _copy_partition(target, backup)
+        _write_marker(entry, {"path": relative, "existed": existed})
+
+    def remove_parquet(self, target: Path) -> None:
+        """Remove a partition with the same recovery guarantees as replacement."""
+        def remove() -> None:
+            self._record_undo(target)
+            try:
+                target.unlink()
+            finally:
+                if not target.exists():
+                    self._changed = True
+                    self._range_known = False
+            _fsync_directory(target.parent)
+
+        self._locked_claim(remove)
 
     def heartbeat(self) -> None:
         """发布进行中主动续期, 供长计算阶段调用。
@@ -403,7 +491,7 @@ class EnrichedPublication:
         if not self._publishing:
             self._changed = False
             return
-        release_ready = not self._changed
+        release_ready = not self._changed and self._base_recoverable
         path = _marker_path(self.data_dir, self.asset_type)
         try:
             if release_ready:
@@ -419,6 +507,7 @@ class EnrichedPublication:
                                 _write_marker(
                                     path, self._base_snapshot.payload()
                                 )
+                                shutil.rmtree(_undo_directory(path, self._publication_id), ignore_errors=True)
                         break
                     except EnrichedGenerationUnavailableError:
                         if time.monotonic() >= deadline:
@@ -436,8 +525,9 @@ class EnrichedPublication:
         temporary = out.with_name(f".{out.name}.{uuid.uuid4().hex}.tmp")
 
         def _replace() -> None:
-            os.replace(temporary, out)
+            self._record_undo(out)
             self._changed = True
+            os.replace(temporary, out)
             self._record_changed_partition(df, out)
             _fsync_directory(out.parent)
 
@@ -498,6 +588,7 @@ class EnrichedPublication:
                 generation, self._changed_from if self._range_known else None,
             )
             _write_marker(path, snapshot.payload())
+            shutil.rmtree(_undo_directory(path, self._publication_id), ignore_errors=True)
         self._publishing = False
         # 待发布内容已全部落盘, 复位脏标记: 多日期分区写入复用同一发布对象,
         # 无变化分区会再调 commit() (空提交) — 不复位会以过期脏标记命中
@@ -519,19 +610,7 @@ class EnrichedPublication:
             and now_ns - last < _HEARTBEAT_INTERVAL_S * 1_000_000_000
         ):
             return
-        generation = current.get("generation")
-        _write_marker(path, {
-            "state": "publishing",
-            "generation": (
-                generation
-                if isinstance(generation, str) and generation
-                else self._base_generation
-            ),
-            "publication_id": self._publication_id,
-            "owner_pid": os.getpid(),
-            "updated_at_ns": now_ns,
-            **({"purpose": self.purpose} if self.purpose is not None else {}),
-        })
+        _write_marker(path, {**current, "updated_at_ns": now_ns})
 
     def _claim_or_verify(self) -> None:
         path = _marker_path(self.data_dir, self.asset_type)
@@ -548,7 +627,6 @@ class EnrichedPublication:
                 )
             self._refresh_heartbeat(path, current)
             return
-        _ACTIVE_PUBLICATIONS[self._publication_id] = self
         if current is not None and current.get("state", "ready") != "ready":
             if _publication_claim_is_running(current):
                 raise EnrichedGenerationUnavailableError(
@@ -562,13 +640,17 @@ class EnrichedPublication:
                 raise EnrichedGenerationUnavailableError(
                     "存在其他未完成的指标发布, 请先在数据页重建指标后再修补"
                 )
+            self._base_recoverable = _rollback_publication(path, current, rebuild=self.rebuild)
+            previous_journal = _undo_directory(path, current["publication_id"])
+        else:
+            previous_journal = None
+            self._base_recoverable = True
         generation = None if current is None else current.get("generation")
         if (
             not isinstance(generation, str) or not generation
             or (current is not None and not _is_ready_payload(current))
         ):
             generation = uuid.uuid4().hex
-        self._base_generation = generation
         self._base_snapshot = (
             _snapshot(current) if current is not None and _is_ready_payload(current)
             else EnrichedGenerationSnapshot(generation, generation)
@@ -576,12 +658,20 @@ class EnrichedPublication:
         self._changed_from = None
         # Recovering a partial publication cannot retain any old range versions.
         self._range_known = current is None or _is_ready_payload(current)
+        self._publication_id = uuid.uuid4().hex
+        _undo_directory(path, self._publication_id).mkdir()
+        _fsync_directory(path.parent)
         _write_marker(path, {
             "state": "publishing",
             "generation": generation,
             "publication_id": self._publication_id,
             "owner_pid": os.getpid(),
             "updated_at_ns": time.time_ns(),
+            "undo_version": 1,
+            **({"rebuilding_untracked": True} if not self._base_recoverable else {}),
             **({"purpose": self.purpose} if self.purpose is not None else {}),
         })
+        if previous_journal is not None:
+            shutil.rmtree(previous_journal, ignore_errors=True)
+        _ACTIVE_PUBLICATIONS[self._publication_id] = self
         self._publishing = True

@@ -262,6 +262,14 @@ async def _application_lifespan(app: FastAPI):
         logger.warning("scheduler not started: %s", e)
         app.state.scheduler = None
 
+    if app.state.scheduler is not None:
+        try:
+            from app.custom.strategy_wiki.watch_sync import start_watch
+
+            app.state.strategy_wiki_watch = start_watch(app.state.scheduler, store.data_dir)
+        except (ImportError, ValueError, RuntimeError) as exc:
+            logger.warning("Strategy Wiki local watch unavailable: %s", type(exc).__name__)
+
     # depth sealed: 启动补跑(当天文件不存在) + 盘中轮询(有能力时)
     try:
         depth_service.boot_check()

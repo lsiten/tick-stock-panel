@@ -382,6 +382,13 @@ def test_trade_timing_checks_future_dates_and_next_open_but_respects_minute_entr
     assert audit_trade_timing([trade], {"exit_fill": "open_t+1"}, "matrix_native")["status"] == "failed"
     trade["exit_reason"] = "forced_close"
     assert audit_trade_timing([trade], {"exit_fill": "open_t+1"}, "matrix_native")["status"] == "passed"
+    trade = {"symbol": "600000.SH", "entry_signal_date": "2024-01-05", "entry_date": "2024-01-09"}
+    config = {"entry_fill": "open_t+1"}
+    sessions = ["2024-01-05", "2024-01-08", "2024-01-09"]
+    assert audit_trade_timing([trade], config, "matrix_native")["status"] == "insufficient"
+    assert audit_trade_timing([trade], config, "matrix_native", sessions)["status"] == "failed"
+    trade["entry_date"] = "2024-01-08"
+    assert audit_trade_timing([trade], config, "matrix_native", sessions)["status"] == "passed"
 
 
 def test_unknown_strategy_keeps_legacy_error_contract(service_factory):

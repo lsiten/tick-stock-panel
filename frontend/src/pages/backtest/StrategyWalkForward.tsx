@@ -289,7 +289,11 @@ export function StrategyWalkForward() {
             </div>
 
             {/* OOS 拼接净值曲线 (walk-forward 核心产出) */}
-            <OosEquityChart curve={summary.oos_equity_curve} />
+            {summary.oos_overlap
+              ? <p className="text-sm text-secondary">测试窗口有重叠，仅展示逐折结果。</p>
+              : summary.oos_path_reason
+                ? <p className="text-sm text-secondary">{summary.oos_path_reason}</p>
+                : <OosEquityChart curve={summary.oos_equity_curve} />}
 
             {/* 参数漂移轨迹: 各折最优参数逐参数序列 + 收敛徽章 */}
             <ParamDrift folds={result.folds} />

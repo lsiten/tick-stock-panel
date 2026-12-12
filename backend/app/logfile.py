@@ -39,6 +39,10 @@ class StallSafeRotatingFileHandler(RotatingFileHandler):
     _failures = 0
     _stopping = False
 
+    def emit(self, record) -> None:
+        if not self._stopping:
+            super().emit(record)
+
     def rotate(self, source, dest) -> None:
         try:
             os.rename(source, dest)
@@ -56,11 +60,16 @@ class StallSafeRotatingFileHandler(RotatingFileHandler):
         self._failures += 1
         exc = sys.exc_info()[1]
         if self._failures < _MAX_ROTATE_FAILURES:
-            logger.warning("文件日志滚动失败 (%s): %s — 若持续失败将停用文件输出",
-                           type(exc).__name__ if exc else "未知错误", exc)
+            self._stopping = True
+            try:
+                self._report_failure(logging.WARNING, "文件日志滚动失败 (%s): %s — 若持续失败将停用文件输出",
+                                     type(exc).__name__ if exc else "未知错误", exc)
+            finally:
+                self._stopping = False
             return
         self._stopping = True
-        logger.error(
+        self._report_failure(
+            logging.ERROR,
             "文件日志已停用: %s。多为日志文件被其他进程占用 (Windows: 残留 backend 进程"
             "或编辑器打开 %s)。终端日志不受影响, 清理占用后重启恢复。",
             exc, self.baseFilename,
@@ -70,6 +79,12 @@ class StallSafeRotatingFileHandler(RotatingFileHandler):
             root.removeHandler(self)
         with contextlib.suppress(Exception):  # 关闭失败不值得再产生新噪音
             self.close()
+
+    @staticmethod
+    def _report_failure(level: int, message: str, *args: str | BaseException | None) -> None:
+        # Newer CPython suppresses Logger calls while a handler is emitting.
+        diagnostic = logger.makeRecord(logger.name, level, __file__, 0, message, args, None)
+        logger.callHandlers(diagnostic)
 
 
 def _migrate_legacy(log_dir, filename: str) -> None:

@@ -143,7 +143,7 @@ def test_build_tool_schemas():
     schemas = tool_catalog.build_tool_schemas()
     names = [s["function"]["name"] for s in schemas]
     assert names == [
-        "list_factors", "list_strategies", "list_data_capabilities", "run_backtest",
+        "list_factors", "list_strategies", "list_data_capabilities", "search_strategy_wiki", "run_backtest",
     ]
     for s in schemas:
         assert s["type"] == "function"

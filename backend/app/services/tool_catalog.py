@@ -23,6 +23,7 @@ LIST_FACTORS = "list_factors"
 LIST_STRATEGIES = "list_strategies"
 LIST_DATA_CAPABILITIES = "list_data_capabilities"
 RUN_BACKTEST = "run_backtest"
+SEARCH_STRATEGY_WIKI = "search_strategy_wiki"
 
 # run_backtest 回传给 LLM 的 stats 键白名单 (控制 token, 不塞曲线/成交明细)
 _BACKTEST_STATS_KEYS: frozenset[str] = frozenset({
@@ -54,7 +55,7 @@ def _function_schema(name: str, description: str, parameters: dict[str, Any]) ->
 
 
 def build_tool_schemas() -> list[dict[str, Any]]:
-    """组装 4 个工具的 OpenAI tools 格式 JSON Schema (纯静态, 无运行时状态)。"""
+    """组装工具的 OpenAI tools 格式 JSON Schema (纯静态, 无运行时状态)。"""
     return [
         _function_schema(
             LIST_FACTORS,
@@ -98,9 +99,25 @@ def build_tool_schemas() -> list[dict[str, Any]]:
             },
         ),
         _function_schema(
+            SEARCH_STRATEGY_WIKI,
+            "按关键词搜索交易 Wiki，返回经验页和原始出处。提供完整股票代码时，"
+            "会返回该股配对条目、已归档样本、参数、回测证据和反馈。历史研究指定 as_of。"
+            "证据级别区分前向冻结和历史配置冻结，引用核对只说明转写出处。短关键词更适合中文检索。",
+            {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "如 巴菲特、低 Beta、左侧"},
+                    "symbol": {"type": "string", "description": "可选完整代码，如 600406.SH"},
+                    "strategy_id": {"type": "string", "description": "可选策略 ID，配合股票筛选证据"},
+                    "as_of": {"type": "string", "description": "可选北京时间截止日 YYYY-MM-DD，仅返回当日已归档证据"},
+                },
+                "required": [],
+            },
+        ),
+        _function_schema(
             RUN_BACKTEST,
             "对已保存到 data/strategies/ 的策略 (含 ai_ 草稿) 跑一次全量回测, "
-            "返回夏普/回撤/胜率/盈亏比等精简指标。只读操作, 不修改任何策略文件。",
+            "返回夏普/回撤/胜率/盈亏比等指标。启动回测计算，不修改策略文件。",
             {
                 "type": "object",
                 "properties": {
@@ -290,6 +307,12 @@ async def execute_tool(
             result = list_strategies(engine)
         elif name == LIST_DATA_CAPABILITIES:
             result = list_data_capabilities()
+        elif name == SEARCH_STRATEGY_WIKI:
+            if data_dir is None:
+                return {"ok": False, "error": "数据目录未注入"}
+            from app.custom.strategy_wiki.reference import ReferenceQuery, search_reference
+
+            result = await asyncio.to_thread(search_reference, Path(data_dir), ReferenceQuery.model_validate(args))
         elif name == RUN_BACKTEST:
             if data_dir is None:
                 return {"ok": False, "error": "数据目录未注入"}

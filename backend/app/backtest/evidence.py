@@ -11,7 +11,7 @@ import json
 import os
 import re
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -335,9 +335,13 @@ def load_evidence(data_dir: Path, run_id: str) -> dict:
     return value
 
 
-def audit_trade_timing(trades: list[dict], config: dict, backend: str) -> dict:
+def audit_trade_timing(
+    trades: list[dict], config: dict, backend: str, sessions: Iterable[str] = (),
+) -> dict:
     """检查已记录的信号日与成交日，不把期末估值记录当成次日信号成交。"""
-    differences, compared, examples = 0, 0, []
+    days = sorted(set(sessions))
+    successors = dict(zip(days, days[1:], strict=False))
+    differences, compared, unverified, examples = 0, 0, 0, []
     for trade in trades:
         for side in ("entry", "exit"):
             signal = trade.get(f"{side}_signal_date")
@@ -350,8 +354,11 @@ def audit_trade_timing(trades: list[dict], config: dict, backend: str) -> dict:
                 next_open = False  # 分钟策略按触发分钟入场，忽略日线 entry_fill。
             if side == "exit" and trade.get("exit_reason") != "signal":
                 next_open = False
+            if next_open and fill > signal and signal not in successors:
+                unverified += 1
+                continue
             compared += 1
-            if signal > fill or (next_open and signal == fill):
+            if signal > fill or (next_open and fill != successors.get(signal)):
                 differences += 1
                 if len(examples) < _EXAMPLES:
                     examples.append({
@@ -359,8 +366,10 @@ def audit_trade_timing(trades: list[dict], config: dict, backend: str) -> dict:
                         "signal_date": signal, "fill_date": fill,
                     })
     return {
-        "status": "failed" if differences else "passed" if compared else "insufficient",
+        "status": "failed" if differences else "partial" if compared and unverified
+        else "passed" if compared else "insufficient",
         "compared_values": compared, "differences": differences, "examples": examples,
+        "unverified_values": unverified,
     }
 
 
@@ -412,10 +421,12 @@ class EvidenceRecorder:
         self.data_dir = data_dir
         self.config = config
         self.strategy = strategy
+        self.started_at = datetime.now(UTC).isoformat()
         self.cancel_event = cancel_event
         self.datasets: dict[str, dict] = {}
         self.outputs: dict[str, dict] = {}
         self.reports: list[dict] = []
+        self.trade_sessions: set[str] = set()
         self.raw_panel: pl.DataFrame | None = None
         self.prepare_panel: Callable | None = None
         self.definitions = definition_versions(data_dir, strategy)
@@ -434,12 +445,14 @@ class EvidenceRecorder:
 
     def capture_panel(self, raw, prepare, auxiliaries) -> None:
         self.raw_panel, self.prepare_panel = raw, prepare
+        self.trade_sessions.update(str(day)[:10] for day in raw["date"].unique())
         self.record_frame("daily_base", raw)
         for name, frame in auxiliaries.items():
             if frame is not None:
                 self.record_frame(name, frame)
 
     def check_matrix(self, market, signals, evaluate) -> None:
+        self.trade_sessions.update(str(day)[:10] for day in market.timestamp_labels)
         self.datasets["daily_matrix"] = fingerprint_matrix(market)
         self.reports.append({
             "scope": "daily_signals",
@@ -518,6 +531,7 @@ class EvidenceRecorder:
         runtime = self.runtime
         return {
             "schema_version": 1, "run_id": result.run_id,
+            "started_at": self.started_at,
             "created_at": datetime.now(UTC).isoformat(),
             "runtime": runtime,
             "config": effective_config, "config_sha256": config_digest,
@@ -532,7 +546,9 @@ class EvidenceRecorder:
                 "data": data_digest, "strategy": strategy["sha256"], "config": config_digest, "runtime": runtime,
             }),
             "lookahead": {**summary, "reports": self.reports, "sampled": True},
-            "execution_timing": audit_trade_timing(result.trades, effective_config, self.strategy.execution_backend),
+            "execution_timing": audit_trade_timing(
+                result.trades, effective_config, self.strategy.execution_backend, self.trade_sessions,
+            ),
             "outputs": self.outputs,
             "result_summary": {
                 key: _scalar(result.stats.get(key)) for key in (

@@ -240,6 +240,41 @@ def test_show_guide_returns_guide_without_saving() -> None:
     assert "next" in out
 
 
+async def test_minute_strategy_guide_selects_its_backend_and_rejects_invalid_topic(tmp_path: Path) -> None:
+    ctx = assistant_tools.ToolContext.build(data_dir=str(tmp_path), engine=object())
+    minute = await assistant_tools.execute_assistant_tool(
+        "create_strategy", {"show_guide": True, "guide_topic": "minute"}, ctx,
+    )
+    assert minute["ok"] is True
+    text = minute["result"]["guide"]
+    assert 'EXECUTION_BACKEND = "minute_filter"' in text
+    assert 'EXECUTION_BACKEND = "polars_expr"' not in text
+    assert "action_ok" not in minute["result"]
+    invalid = await assistant_tools.execute_assistant_tool(
+        "create_strategy", {"show_guide": True, "guide_topic": ["typo"]}, ctx,
+    )
+    assert invalid == {"ok": False, "error": "guide_topic 可选 daily、minute 或 matrix。"}
+    assert list(tmp_path.iterdir()) == []
+
+
+async def test_daily_strategy_guide_supplies_a_working_date_parameter_example(tmp_path: Path) -> None:
+    import re
+    from datetime import date
+
+    import polars as pl
+
+    ctx = assistant_tools.ToolContext.build(data_dir=str(tmp_path), engine=object())
+    daily = await assistant_tools.execute_assistant_tool(
+        "create_strategy", {"show_guide": True, "guide_topic": "daily"}, ctx,
+    )
+    blocks = re.findall(r"```python\n(.*?)```", daily["result"]["guide"], re.DOTALL)
+    [example] = [block for block in blocks if 'params.get("anchor_date"' in block]
+    namespace: dict[str, Any] = {"params": {"anchor_date": "2026-08-03"}}
+    exec(example, namespace)  # The shipped tool reference is the executable example under test.
+    dates = pl.DataFrame({"date": [date(2026, 8, 2), date(2026, 8, 3)]})
+    assert dates.filter(pl.col("date") >= namespace["anchor_date"])["date"].to_list() == [date(2026, 8, 3)]
+
+
 def test_show_guide_call_is_read_only() -> None:
     """取规范不产生写副作用 → 不弹确认卡 (否则两步建策略要点两次)。"""
     assert assistant_actions.is_read_only_call("create_strategy", {"show_guide": True}) is True

@@ -29,6 +29,8 @@ from typing import Any
 
 import polars as pl
 
+from app.custom.assistant.actions import ACTION_TOOLS, is_read_only_call
+from app.custom.assistant.strategy_guide import read_strategy_guide
 from app.market_time import cn_today
 from app.services import tool_catalog
 
@@ -808,17 +810,6 @@ _SIGNAL_FIELD_HINT = (
     "annual_vol_20d/consecutive_limit_ups; 右值数字直接写, 字段引用写 'field:字段名'"
 )
 
-# 写操作工具: 结果里补统一的 action_ok / action 字段。
-# 历史上分别返回 created / added / started, 模型要逐工具记住哪个字段代表"已生效";
-# 统一后只需认 action_ok (原字段保留, 不破坏既有消费方)。
-ACTION_RESULT_TOOLS: frozenset[str] = frozenset({
-    "create_signal_strategy",
-    "create_monitor_rule",
-    "create_strategy",
-    "add_to_watchlist",
-    "sync_data",
-})
-
 # 策略源码上限: 正常策略 200~400 行, 60KB 足够; 防止模型一次灌入超大文本
 _MAX_STRATEGY_CODE_CHARS = 60_000
 
@@ -962,23 +953,6 @@ def _create_signal_strategy(args: dict[str, Any], ctx: ToolContext) -> dict[str,
     }
 
 
-def _strategy_guide_text() -> str:
-    """读取策略编写规范 (内置精简指南)。
-
-    助手没有文件读取工具, 让模型「去读 prompts/xxx.md」是够不着的指令 ——
-    它只会凭印象编格式, 然后被保存校验拒掉。这里把规范作为工具返回值直接给它。
-    """
-    prompts = Path(__file__).resolve().parents[2] / "strategy" / "prompts"
-    for name in ("strategy-guide-compact.md", "strategy-example.md"):
-        p = prompts / name
-        if p.exists():
-            try:
-                return p.read_text(encoding="utf-8")
-            except OSError:
-                continue
-    return ""
-
-
 def _create_strategy(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     """把完整 Python 策略代码落盘为 ai_ 草稿。
 
@@ -991,13 +965,7 @@ def _create_strategy(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     必须先拿到 META 字段与信号函数契约, 再写代码, 否则必然被校验拒。
     """
     if args.get("show_guide"):
-        guide = _strategy_guide_text()
-        if not guide:
-            raise ValueError("策略编写规范文件缺失, 无法生成策略。")
-        return {
-            "guide": guide,
-            "next": "请严格按此规范编写完整策略文件, 再调用 create_strategy(不带 show_guide) 保存。",
-        }
+        return dict(read_strategy_guide(args.get("guide_topic")))
 
     from app.api.strategy import StrategyCodeSaveRequest, save_strategy_code_core
 
@@ -1674,18 +1642,12 @@ def _local_tool_schemas() -> list[dict[str, Any]]:
         ),
         _schema(
             "create_strategy",
-            "创建 AI 策略 (动作工具)。两步用法, 必须按顺序: "
-            "① 先调用 create_strategy(show_guide=true) 获取策略编写规范 "
-            "(META 字段/信号函数契约/示例代码), 不要跳过这步凭印象写; "
-            "② 严格按规范写出完整策略 Python 源码后, 调用 create_strategy(name, description, code) 保存。"
-            "支持分钟策略 minute_filter（timeframes=['1m']，filter_minute_history）与日线策略，"
-            "适用于声明式信号表达不了的复杂逻辑 (多因子评分、自定义列、跨日时序)。"
-            "简单思路优先用 create_signal_strategy。保存后为 research_only 草稿态, 需用户在策略页发布才生效。",
+            "创建 AI 策略草稿。先用 show_guide=true 查询 daily（日线）、minute（分钟）或 matrix（矩阵）规范，"
+            "再提交完整 Python 代码保存草稿。策略页发布后生效。",
             {
-                "show_guide": {
-                    "type": "boolean",
-                    "description": "true = 只返回策略编写规范, 不保存 (第一步必用)",
-                },
+                "show_guide": {"type": "boolean", "description": "只返回编写规范，不保存"},
+                "guide_topic": {"type": "string", "enum": ["daily", "minute", "matrix"],
+                                "description": "仅用于读规范；兼容旧请求，省略则返回完整指南"},
                 "name": {"type": "string", "description": "策略中文名, 简洁 (如 强势反包)"},
                 "description": {"type": "string", "description": "一句话说明策略选股逻辑"},
                 "code": {"type": "string", "description": "完整策略 Python 源码 (含 META 字典), 上限 60000 字符"},
@@ -1779,13 +1741,16 @@ async def execute_assistant_tool(name: str, args: dict[str, Any], ctx: ToolConte
             return {"ok": True, "result": _mark_action_result(name, args, result)}
         except Exception as exc:  # 工具失败按契约回填给模型, 不打断对话流
             return {"ok": False, "error": str(exc) or exc.__class__.__name__}
-    return await tool_catalog.execute_tool(
+    payload = await tool_catalog.execute_tool(
         name,
         args,
         engine=ctx.engine,
         repo=ctx.repo,
         data_dir=str(ctx.data_dir) if ctx.data_dir else None,
     )
+    if payload.get("ok"):
+        payload["result"] = _mark_action_result(name, args, payload["result"])
+    return payload
 
 
 def _mark_action_result(name: str, args: dict[str, Any] | None, result: Any) -> Any:
@@ -1794,11 +1759,11 @@ def _mark_action_result(name: str, args: dict[str, Any] | None, result: Any) -> 
     只读调用不标记: create_strategy(show_guide=true) 只返回编写规范、不落盘,
     标成 action_ok 会让模型以为策略已创建。
     """
-    if not isinstance(result, dict) or name not in ACTION_RESULT_TOOLS:
+    if not isinstance(result, dict) or name not in ACTION_TOOLS:
         return result
     if "action_ok" in result:
         return result
-    if name == "create_strategy" and (args or {}).get("show_guide"):
+    if is_read_only_call(name, args):
         return result
     marked = dict(result)
     marked["action"] = name

@@ -186,6 +186,17 @@ def list_symbols() -> list[dict]:
         return [] if df.is_empty() else df.to_dicts()
 
 
+def group_snapshot(group_id: str) -> tuple[str, list[str]] | None:
+    """Read the group name and membership from the same watchlist revision."""
+    with _LOCK:
+        group = next((item for item in _read_groups() if item["id"] == group_id), None)
+        if group is None:
+            return None
+        return group["name"], [
+            item["symbol"] for item in _read_entries().to_dicts() if group_id in item["group_ids"]
+        ]
+
+
 def add(symbol: str, note: str = "", group_id: str | None = None) -> list[dict]:
     rows, _ = add_batch([symbol], note=note, group_id=group_id)
     return rows

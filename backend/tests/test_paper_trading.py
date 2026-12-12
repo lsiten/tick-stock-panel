@@ -360,6 +360,45 @@ def test_partial_ledger_line_does_not_swallow_retried_fill(tmp_path):
     assert paper.load_positions(tmp_path)[SYM]["qty"] == 100
 
 
+def test_position_cap_rechecked_for_pending_openings_and_reentries(tmp_path, monkeypatch):
+    day = date(2026, 9, 24)
+    _cap_account(tmp_path)
+    monkeypatch.setattr(paper, "MAX_POSITION_SYMBOLS", 1)
+    other = "600000.SH"
+
+    def freeze(on: date, minute: int) -> None:
+        monkeypatch.setattr(paper, "cn_today", lambda: on)
+        monkeypatch.setattr(paper, "cn_now", lambda: datetime.combine(on, time(10, minute), CN_TZ))
+
+    freeze(day - timedelta(days=1), 0)
+    opening, error = paper.create_order(tmp_path, other, "buy", qty=100, ref_price=10)
+    assert opening is not None, error
+    assert len(paper.evaluate_intraday(tmp_path, {other: 10})) == 1
+
+    freeze(day, 0)
+    closing, error = paper.create_order(tmp_path, other, "sell", qty=100)
+    assert closing is not None, error
+    assert len(paper.evaluate_intraday(tmp_path, {other: 10})) == 1
+
+    orders = []
+    for minute, symbol in enumerate((SYM, other, SYM), start=1):
+        freeze(day, minute)
+        order, error = paper.create_order(tmp_path, symbol, "buy", qty=100, ref_price=10)
+        assert order is not None, error
+        orders.append(order)
+
+    assert len(paper.evaluate_intraday(tmp_path, {SYM: 10, other: 10})) == 2
+    first, reentry, addition = (paper.get_order(tmp_path, order["id"]) for order in orders)
+    assert first["status"] == addition["status"] == "filled"
+    assert reentry["status"] == "expired" and "上限" in reentry["reason"]
+    assert {
+        symbol: pos["qty"]
+        for symbol, pos in paper.load_positions(tmp_path).items()
+        if pos["qty"] > 0
+    } == {SYM: 200}
+    rejected, error = paper.create_order(tmp_path, other, "buy", qty=100, ref_price=10)
+    assert rejected is None and error and "上限" in error
+
 def test_settle_idempotent_no_double_fill(tmp_path):
     day = date(2026, 9, 24)
     _cap_account(tmp_path)

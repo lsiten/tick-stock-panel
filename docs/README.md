@@ -45,3 +45,5 @@
 - [TickFlow 早期探测](./tickflow-pro-phase1-probe.md) · [共享限流设计](./tickflow-pro-shared-rate-limit.md)
 
 应用运行时使用的策略提示词见 [策略模板与编写规范](../backend/app/strategy/prompts/strategy-guide.md)。它们随代码使用，外部 AI 任务从 [AI 接入指南](./ai-integration.md)开始。
+
+- [策略 Wiki 与单股策略调试](strategy-wiki.md)

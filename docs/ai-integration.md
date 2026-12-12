@@ -10,6 +10,8 @@
 | 让 AI 做新指标、接入数据源或定制页面 | [开发并导入扩展](#开发并导入扩展) | 交付物能在同版工作台预览、导入并生效 |
 | 复跑有固定输入和归档的研究任务 | [引擎研究](./engine-platform/workbench-research-jobs.md) | 能预检输入、读取任务结果并复核价格口径 |
 
+内置助手会先提供简明的工具契约。需要参数、默认值或单位时，可用只读的 `describe_tools` 查询最多三个工具。创建策略时先按执行后端读取对应规范，`create_strategy(show_guide=true, guide_topic=...)` 支持 `daily`、`minute` 和 `matrix`。工具返回草稿后，可在策略页检查再发布。
+
 ## 连接已有工作台
 
 1. 从「设置 → 开放接口」新建 Token。行情查询用 `read:market`，策略和告警用 `read:analysis`，扩展表查询用 `read:ext`。按任务选择权限。

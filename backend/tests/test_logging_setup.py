@@ -136,6 +136,8 @@ def test_persistent_rotate_failure_disables_handler(data_dir, no_leaked_handlers
 
     with caplog.at_level(logging.WARNING, logger="app.logfile"):
         log.warning("first-%s", "x" * 80)
+        assert handler in logging.getLogger().handlers
+        log.warning("second-%s", "x" * 80)
 
     text = caplog.text
     assert "文件日志滚动失败" in text

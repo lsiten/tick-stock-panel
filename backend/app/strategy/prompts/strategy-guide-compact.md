@@ -90,6 +90,15 @@ REQUIRED_FEATURES = {"ma20", "momentum_20d"}
 
 `filter_history()` 必须返回所有匹配行，不要只过滤最新日期；回测需要全区间命中。
 
+**date 参数先转换再与 Polars Date 列比较**（JSON 值是字符串）：
+
+```python
+from datetime import date as _date
+anchor_raw = params.get("anchor_date", "2024-01-01")
+anchor_date = _date.fromisoformat(anchor_raw) if isinstance(anchor_raw, str) else anchor_raw
+# 之后才能: pl.col("date") == anchor_date  或  pl.col("date") > anchor_date
+```
+
 ## matrix_native 文件结构
 
 当请求明确指定 `matrix_native` 时，不得生成 `filter()` 或 `filter_history()`：
@@ -129,15 +138,6 @@ class ExampleMatrixStrategy:
         return make_signal_matrix(market.shape, entry=entry.astype(np.uint8))
 
 MATRIX_STRATEGY = ExampleMatrixStrategy()
-```
-
-**date 参数先转换再与 Polars Date 列比较**（JSON 值是字符串）：
-
-```python
-from datetime import date as _date
-anchor_raw = params.get("anchor_date", "2024-01-01")
-anchor_date = _date.fromisoformat(anchor_raw) if isinstance(anchor_raw, str) else anchor_raw
-# 之后才能: pl.col("date") == anchor_date  或  pl.col("date") > anchor_date
 ```
 
 ## minute_filter 分钟策略

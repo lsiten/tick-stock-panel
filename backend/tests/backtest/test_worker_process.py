@@ -427,7 +427,10 @@ def test_spawn_walkforward_reuses_shared_matrix_across_folds(tmp_path):
 
     result = run_worker_task(make_worker_task("walkforward", data_dir, config))
 
-    assert result["n_folds"] == 2
+    assert result["n_folds"] == 3
+    assert [(fold["test_start"], fold["test_end"]) for fold in result["folds"]] == [
+        ("2024-01-03", "2024-01-03"), ("2024-01-05", "2024-01-05"), ("2024-01-07", "2024-01-07"),
+    ]
     assert result["shared_market_data"] is True
     assert result["shared_market_data_bytes"] > 0
     assert all(fold["oos_stats"]["shared_market_data"] for fold in result["folds"])
@@ -784,9 +787,9 @@ def test_spawn_walkforward_skips_folds_before_available_matrix_data(tmp_path):
 
     result = run_worker_task(make_worker_task("walkforward", data_dir, config))
 
-    assert result["n_planned_folds"] == 4
-    assert result["n_skipped"] == 1
-    assert result["skipped"][0]["reason"] == "训练区间无可用行情数据"
+    assert result["n_planned_folds"] == 5
+    assert result["n_skipped"] == 2
+    assert [fold["reason"] for fold in result["skipped"]] == ["训练区间无可用行情数据"] * 2
     assert result["n_folds"] == 3
     assert result["worker"]["worker_exitcode"] == 0
 

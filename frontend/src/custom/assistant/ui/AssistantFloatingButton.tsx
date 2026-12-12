@@ -53,7 +53,7 @@ function saveY(y: number) {
   } catch { /* 存储不可用时仅内存态 */ }
 }
 
-export function AssistantFloatingButton() {
+export function AssistantFloatingButton({ hideOnNarrow = false }: { readonly hideOnNarrow?: boolean }) {
   const { open, sending, fabVisible } = useAssistantStore()
   const [y, setY] = useState<number>(() => loadY())
   const tabRef = useRef<HTMLButtonElement>(null)
@@ -138,7 +138,8 @@ export function AssistantFloatingButton() {
       className={cn(
         // z-30 = 常驻入口层: 在页面内容之上, 但低于 z-40 遮罩与 z-50 弹窗 —
         // 弹窗打开时标签被盖住, 不再遮挡弹窗内容 (与 AiConfigEntry 同层)。
-        'group fixed right-0 z-30 flex w-7 touch-none cursor-pointer flex-col items-center justify-center gap-1',
+        'group fixed right-0 z-30 touch-none cursor-pointer flex w-7 flex-col items-center justify-center gap-1',
+        hideOnNarrow ? 'hidden md:flex' : 'flex',
         'rounded-l-btn border border-r-0 border-border/90 bg-surface/95 py-2.5 backdrop-blur-md',
         'shadow-[0_2px_10px_rgba(0,0,0,0.08)] dark:shadow-[0_2px_12px_rgba(0,0,0,0.35)]',
         'transition-colors duration-150 ease-smooth',

@@ -310,7 +310,9 @@ async def test_input_budget_is_checked_after_tool_reasoning_grows(monkeypatch):
     monkeypatch.setattr(chat_service, "ai_configured", lambda: True)
     monkeypatch.setattr(chat_service, "is_codex_cli_provider", lambda: True)
     monkeypatch.setattr(chat_service, "build_system_prompt", lambda *args, **kwargs: "s")
-    monkeypatch.setattr(chat_service, "current_ai_context_window", lambda: 100)
+    schemas = [s for s in assistant_tools.build_tool_schemas() if s["function"]["name"] == "list_strategies"]
+    monkeypatch.setattr(assistant_tools, "build_tool_schemas", lambda: schemas)
+    monkeypatch.setattr(chat_service, "current_ai_context_window", lambda: 270)
     monkeypatch.setattr(chat_service, "current_ai_max_output_tokens", lambda: 10)
     monkeypatch.setattr(chat_service, "stream_codex_round", round_)
     monkeypatch.setattr(assistant_tools, "execute_assistant_tool", execute)

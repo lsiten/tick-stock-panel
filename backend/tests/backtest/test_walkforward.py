@@ -29,11 +29,21 @@ def test_folds_rolling_windows():
     assert len(folds) > 0
     f0 = folds[0]
     assert f0.train_start == date(2024, 1, 1)
-    assert f0.train_end == date(2024, 3, 31)     # +90d (2024 闰年)
-    assert f0.test_start == date(2024, 4, 1)     # train_end + 1天 (隔断前视泄漏)
-    assert f0.test_end == date(2024, 5, 1)       # +30d
+    assert f0.train_end == date(2024, 3, 30)
+    assert f0.test_start == date(2024, 3, 31)
+    assert f0.test_end == date(2024, 4, 29)
     # 滚动: 下一折训练起点 +step
     assert folds[1].train_start == date(2024, 1, 31)  # +30d
+    assert all(before.test_end < after.test_start for before, after in zip(folds, folds[1:]))
+
+
+def test_overlapping_folds_keep_diagnostics_without_compounding():
+    first = {**_rec(0, 1.0, 0.1, 1.0), "test_start": "2024-01-01", "test_end": "2024-01-10"}
+    second = {**_rec(1, 1.0, 0.2, 1.0), "test_start": "2024-01-10", "test_end": "2024-01-19"}
+    summary = aggregate_oos([first, second], objective="sortino")
+    assert summary["compounded_oos_return"] is None
+    assert summary["oos_equity_curve"] == []
+    assert summary["n_folds"] == 2
 
 
 def test_folds_test_starts_day_after_train_end():

@@ -78,8 +78,8 @@ async def test_codex_round_uses_schema_and_preserves_full_history(cli_process):
     args = cli_process["args"]
     assert args[args.index("--sandbox") + 1] == "read-only"
     assert args[args.index("--model") + 1] == "test-model"
-    # 助手原有 240s 时限不能缩短 Codex 文本入口既有的 600s 预算。
-    assert cli_process["timeout"] == 600
+    # 短调用仍为模型工具轮次保留 120 秒，较长的显式配置由单独的测试覆盖。
+    assert cli_process["timeout"] == 120
     assert not cli_process["schema_path"].exists()  # 临时 schema 随隔离目录清理
 
 

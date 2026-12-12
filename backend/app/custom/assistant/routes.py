@@ -56,6 +56,10 @@ class ActionDecisionRequest(BaseModel):
     approve: bool
 
 
+class ChannelPayload(BaseModel):
+    values: dict[str, str] = Field(default_factory=dict)
+
+
 class AssistantSessionsPayload(BaseModel):
     """前端 store.ts 的持久化载荷: 会话数组 + 活跃会话 id。
 
@@ -132,9 +136,6 @@ def build_router() -> APIRouter:
             return feishu_registration.status(session_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="飞书扫码会话不存在或已过期") from exc
-
-    class ChannelPayload(BaseModel):
-        values: dict[str, str] = Field(default_factory=dict)
 
     @router.put("/channels/{platform}")
     async def save_channel(platform: str, req: ChannelPayload, request: Request) -> dict:

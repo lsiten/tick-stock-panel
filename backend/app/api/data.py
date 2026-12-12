@@ -719,8 +719,8 @@ def _clear_data_impl(request: Request):
     # 残留的 publishing 标记(owner pid 已死)不应永久阻塞清空; 活进程的发布
     # 仍会被拦(another publication is active), 写盘竞态保护不受影响。
     publications = {
-        "kline_daily_enriched": EnrichedPublication(data_dir, "stock", recover=True),
-        "kline_etf_enriched": EnrichedPublication(data_dir, "etf", recover=True),
+        "kline_daily_enriched": EnrichedPublication(data_dir, "stock", recover=True, rebuild=True),
+        "kline_etf_enriched": EnrichedPublication(data_dir, "etf", recover=True, rebuild=True),
     }
 
     for sub in (
@@ -738,10 +738,11 @@ def _clear_data_impl(request: Request):
             publication.begin()
         try:
             for f in parquet_files:
-                f.unlink()
-                deleted += 1
                 if publication is not None:
-                    publication.mark_changed()
+                    publication.remove_parquet(f)
+                else:
+                    f.unlink()
+                deleted += 1
             for child in list(d.iterdir()):
                 if child.is_dir():
                     shutil.rmtree(child, ignore_errors=True)

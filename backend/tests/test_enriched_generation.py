@@ -129,6 +129,28 @@ def test_recovery_replaces_stale_publication_but_not_active_owner(tmp_path) -> N
     assert pl.read_parquet(out)["close"].item() == pytest.approx(12.0)
 
 
+def test_orphaned_multi_partition_publication_rolls_back_before_readers(tmp_path, monkeypatch) -> None:
+    base = tmp_path / "kline_daily_enriched"
+    original = base / "date=2026-08-14" / "part.parquet"
+    added = base / "date=2026-08-15" / "part.parquet"
+    writer = EnrichedPublication(tmp_path)
+    writer.write_parquet(_frame(10), original)
+    first = writer.commit()
+    writer.write_parquet(_frame(12), original)
+    writer.write_parquet(_frame(14), original)
+    writer.write_parquet(_frame(20), added)
+    del writer
+    marker = tmp_path / ".matrix_generation_stock.json"
+    value = json.loads(marker.read_text())
+    value["owner_pid"] = 999_999
+    marker.write_text(json.dumps(value))
+    monkeypatch.setattr("app.enriched_generation.psutil.pid_exists", lambda _: False)
+
+    assert get_enriched_generation(tmp_path) != first
+    assert pl.read_parquet(original)["close"].item() == 10
+    assert not added.exists()
+
+
 def test_recovery_takes_over_when_owner_process_has_exited(tmp_path, monkeypatch) -> None:
     # Read-only process checks must still allow orphan recovery on every platform.
     stale = {

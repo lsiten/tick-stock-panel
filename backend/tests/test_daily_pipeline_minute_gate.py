@@ -5,14 +5,16 @@
 """
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime, time
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from app.jobs import daily_pipeline
-from app.services import data_integrity, preferences
+from app.market_time import CN_TZ
+from app.services import alert_store, data_integrity, preferences
+from app.strategy import paper
 from app.tickflow.capabilities import CapabilitySet
 
 
@@ -79,3 +81,26 @@ def test_minute_stage_gate_routes_by_provider(tmp_path, monkeypatch, provider, e
         assert "sync_minute" not in result["skipped_stages"]
     else:
         assert "sync_minute" in result["skipped_stages"]
+
+
+def test_pipeline_preserves_one_alert_per_fill_across_intraday_and_close(tmp_path, monkeypatch):
+    day = date(2026, 9, 28)
+    monkeypatch.setattr(daily_pipeline, "cn_today", lambda: day)
+    monkeypatch.setattr(paper, "cn_today", lambda: day)
+    monkeypatch.setattr(paper, "cn_now", lambda: datetime.combine(day, time(10), CN_TZ))
+    monkeypatch.setattr(paper, "read_daily_bar", lambda *_: {"open": 10.0, "close": 10.0})
+    paper.create_account(tmp_path, 10_000, slippage_bps=0)
+    symbol = "600519.SH"
+    morning, error = paper.create_order(tmp_path, symbol, "buy", qty=100, ref_price=10)
+    assert morning is not None, error
+    assert len(paper.evaluate_intraday(tmp_path, {symbol: 10.0})) == 1
+    closing, error = paper.create_order(
+        tmp_path, symbol, "buy", qty=100, ref_price=10, order_type="close"
+    )
+    assert closing is not None, error
+
+    _run_pipeline(tmp_path, monkeypatch, "tickflow")
+    _run_pipeline(tmp_path, monkeypatch, "tickflow")
+    alerts = alert_store.list_recent(tmp_path, source="paper")
+    assert len(alerts) == 2
+    assert {row["order_id"] for row in alerts} == {morning["id"], closing["id"]}

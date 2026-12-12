@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from datetime import date
 from pathlib import Path
 
 import polars as pl
@@ -35,7 +36,7 @@ logger = logging.getLogger(__name__)
 ProgressCb = Callable[..., None]
 
 
-def _prune_partial_enriched_partitions(daily_dir: Path, enriched_dir: Path) -> list[str]:
+def _prune_partial_enriched_partitions(daily_dir: Path, enriched_dir: Path, *, remove: bool = True) -> list[str]:
     """删除 symbol 覆盖不完整的 enriched 日期分区, 返回被删的日期 (#223)。
 
     自选实时路径会在全市场 enriched 生成前提前创建当日分区 (只有几只自选),
@@ -69,13 +70,14 @@ def _prune_partial_enriched_partitions(daily_dir: Path, enriched_dir: Path) -> l
             logger.warning("enriched 覆盖检查跳过 %s, 保留分区: %s", part.name, e)
             continue
         if expected - actual:
-            shutil.rmtree(part, ignore_errors=True)
+            if remove:
+                shutil.rmtree(part, ignore_errors=True)
             pruned.append(part.stem.split("=")[1])
     return pruned
 
 
 def _prune_stale_price_partitions(
-    daily_dir: Path, enriched_dir: Path, max_dates: int = 5
+    daily_dir: Path, enriched_dir: Path, max_dates: int = 5, *, remove: bool = True,
 ) -> list[str]:
     """删除收盘价与官方日线不一致的 enriched 日期分区。
 
@@ -111,7 +113,8 @@ def _prune_stale_price_partitions(
             continue
         bad = joined.filter((pl.col("raw_close") - pl.col("close")).abs() > 0.005)
         if not bad.is_empty():
-            shutil.rmtree(enriched_dir / f"date={ds}", ignore_errors=True)
+            if remove:
+                shutil.rmtree(enriched_dir / f"date={ds}", ignore_errors=True)
             pruned.append(ds)
     return pruned
 
@@ -185,7 +188,7 @@ def run_now(
     repo: KlineRepository,
     capset: CapabilitySet,
     on_progress: ProgressCb | None = None,
-    override_start_date: _date | None = None,
+    override_start_date: date | None = None,
     override_symbols: list[str] | None = None,
 ) -> dict:
     """立即执行一次盘后管道,支持进度回调。
@@ -463,22 +466,21 @@ def run_now(
     # 部分分区修复 (#223) + 收盘价过期分区修复: 删除被实时合并提前创建、覆盖不全
     # 或收盘价停留在竞价前快照的 enriched 分区, 让下方计数比较与增量计算把它们
     # 重新当新日期处理 (值级比对以官方日线为准, 实时源不纠错也能自愈)
+    refresh_dates: set[str] = set()
     if enriched_exists:
-        partial_pruned = _prune_partial_enriched_partitions(daily_dir, enriched_dir)
-        stale_pruned = _prune_stale_price_partitions(daily_dir, enriched_dir)
-        pruned_dates = sorted(set(partial_pruned) | set(stale_pruned))
-        if pruned_dates:
+        partial_pruned = _prune_partial_enriched_partitions(daily_dir, enriched_dir, remove=False)
+        stale_pruned = _prune_stale_price_partitions(daily_dir, enriched_dir, remove=False)
+        refresh_dates = set(partial_pruned) | set(stale_pruned)
+        if refresh_dates:
             logger.warning(
                 "compute_enriched: 发现 %d 个异常 enriched 分区 (覆盖不全 %d / 收盘价过期 %d), "
-                "已删除待重算: %s",
-                len(pruned_dates), len(partial_pruned), len(stale_pruned),
-                ", ".join(pruned_dates[:10]),
+                "等待重算: %s",
+                len(refresh_dates), len(partial_pruned), len(stale_pruned),
+                ", ".join(sorted(refresh_dates)[:10]),
             )
-            enriched_exists = enriched_dir.exists() and any(enriched_dir.glob("date=*"))
-            prev_enriched_days = len(list(enriched_dir.glob("date=*"))) if enriched_exists else 0
 
     # 判断新日期方向: 找 daily 和 enriched 的日期集合做比较
-    forward_incremental = False
+    forward_incremental = bool(refresh_dates)
     backward_extension = False
 
     if daily_days > prev_enriched_days and enriched_exists:
@@ -519,6 +521,7 @@ def run_now(
             new_dates_only=True,
             symbols=symbols_to_recompute or None,
             on_batch_done=_enriched_batch_progress,
+            **({"refresh_dates": refresh_dates} if refresh_dates else {}),
         )
         new_enriched_days = len(list(enriched_dir.glob("date=*")))
         emit("compute_enriched", 88, f"enriched 完成,覆盖 {new_enriched_days} 天")
@@ -780,19 +783,6 @@ def run_now(
         paper_summary = totals
         if paper_summary.get("filled") or paper_summary.get("corp_actions"):
             logger.info("paper_settle: %s", paper_summary)
-        # 结算成交留痕 (V3): next_open/close 单的成交发生在盘后管道内, 盘中钩子
-        # 覆盖不到; 管道无 SSE 广播器, 这里补 alert_store 留痕进监控中心即可见。
-        if totals["filled"]:
-            try:
-                from app.services import alert_store
-                settle_events = []
-                for acc_id in paper_trading.list_account_ids(repo.store.data_dir):
-                    settle_events.extend(paper_trading.day_fill_events(
-                        repo.store.data_dir, today.isoformat(), account_id=acc_id))
-                if settle_events:
-                    alert_store.append_many(repo.store.data_dir, settle_events)
-            except Exception as e:
-                logger.warning("模拟盘结算成交留痕失败: %s", e)
         emit("paper_settle", 94, "模拟盘结算完成")
     except Exception as e:
         logger.warning("paper_settle failed (soft): %s", e)
@@ -1445,6 +1435,11 @@ def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOSche
         logger.info("scheduled_review enabled @%02d:%02d mon-fri",
                     review_sched["hour"], review_sched["minute"])
 
+    from app.custom.watchlist_actions.jobs import register_jobs as register_watchlist_actions_jobs
+    from app.forecasting.jobs import register_jobs as register_forecast_jobs
+
+    register_forecast_jobs(scheduler, repo, _get_app_state)
+    register_watchlist_actions_jobs(scheduler, repo, _get_app_state)
     scheduler.start()
     logger.info("scheduler started; instruments@%02d:%02d, pipeline@%02d:%02d, depth@%02d:%02d mon-fri",
                 inst_sched["hour"], inst_sched["minute"], sched["hour"], sched["minute"],

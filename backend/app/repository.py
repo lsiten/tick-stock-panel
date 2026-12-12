@@ -1738,7 +1738,9 @@ class KlineRepository:
                 df = pl.concat([df.filter(~covered), latest], how="diagonal_relaxed")
         return df if df.is_empty() else df.sort(["symbol", "date"])
 
-    def get_backtest_raw_daily(self, symbols, start: date, end: date) -> pl.DataFrame:
+    def get_backtest_raw_daily(
+        self, symbols, start: date, end: date, *, include_trade_activity: bool = False,
+    ) -> pl.DataFrame:
         """Read original OHLC from the date partitions, never from enriched prices."""
         from tivelo_contracts.errors import TiveloError
         from tivelo_data.legacy.repository_files import date_partition_files
@@ -1748,10 +1750,12 @@ class KlineRepository:
             files = date_partition_files(table, start, end)
             if not files:
                 raise ValueError("回测区间没有本地原始日 K，请先同步行情")
+            activity_columns = ("volume", "amount", "quote_ts") if include_trade_activity else ()
             query = pl.scan_parquet(
                 sorted(files), glob=False, hive_partitioning=True, extra_columns="ignore",
+                missing_columns="insert" if include_trade_activity else "raise",
                 schema={"symbol": pl.String, "date": pl.Date,
-                        **dict.fromkeys(("open", "high", "low", "close"), pl.Float64)},
+                        **dict.fromkeys(("open", "high", "low", "close", *activity_columns), pl.Float64)},
                 cast_options=pl.ScanCastOptions(float_cast="upcast", integer_cast="allow-float"),
             )
             if symbols:
@@ -1759,7 +1763,7 @@ class KlineRepository:
             prices = guarded_collect(query.select(
                 "symbol", pl.col("date").cast(pl.Date),
                 *(pl.col(name).cast(pl.Float64).alias(f"raw_{name}")
-                  for name in ("open", "high", "low", "close")),
+                  for name in ("open", "high", "low", "close", *activity_columns)),
             ))
             if files != date_partition_files(table, start, end):
                 raise ValueError("回测期间原始日 K 已更新，请重新运行")
@@ -1768,6 +1772,30 @@ class KlineRepository:
         if prices.is_empty():
             raise ValueError("所选标的没有本地原始日 K，请先同步行情")
         return prices
+
+    def get_backtest_corporate_actions(
+        self, symbols: list[str], start: date, end: date,
+    ) -> pl.DataFrame | None:
+        """Return locally stored adjustment events when the source is available."""
+        path = self.store.data_dir / "adj_factor" / "all.parquet"
+        if not path.exists():
+            return None
+        frame = pl.scan_parquet(path.as_posix(), glob=False)
+        available = frame.collect_schema()
+        details = [
+            pl.col(name).cast(pl.Float64) if name in available
+            else pl.lit(None, dtype=pl.Float64).alias(name)
+            for name in ("dividend", "bonus", "allot")
+        ]
+        return guarded_collect(
+            frame.select(
+                "symbol", pl.col("trade_date").cast(pl.Date),
+                pl.col("ex_factor").cast(pl.Float64), *details,
+            ).filter(
+                pl.col("symbol").is_in(symbols)
+                & pl.col("trade_date").is_between(start, end)
+            )
+        )
 
     def get_index_daily(
         self,
@@ -2792,7 +2820,7 @@ class KlineRepository:
                 publication.write_parquet(merged, part / "part.parquet")
                 for path in paths:
                     if path.name != "part.parquet":
-                        path.unlink()
+                        publication.remove_parquet(path)
             written += incoming.height
         return written
 

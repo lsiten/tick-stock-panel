@@ -1677,9 +1677,10 @@ class QuoteService:
                         self._broadcast_alerts(paper_events)
                         try:
                             from app.services import alert_store
-                            alert_store.append_many(data_dir, paper_events)
+                            auto_events = [event for event in paper_events if event["type"] == "auto_order"]
+                            alert_store.append_many(data_dir, auto_events)
                         except Exception as e:  # noqa: BLE001
-                            logger.warning("模拟盘成交留痕失败: %s", e)
+                            logger.warning("模拟盘自动跟单留痕失败: %s", e)
                         self._maybe_send_system_notifications(paper_events)
                         self._maybe_send_paper_webhook(
                             paper_events, enriched_today, quote_extra)
@@ -1973,7 +1974,7 @@ class QuoteService:
             custom_secret = secrets_store.get_custom_webhook_secret()
             email_config = preferences.get_email_smtp_config()
             email_password = secrets_store.get_email_smtp_password()
-            assistant_runtime = getattr(self._app_state, "assistant_channel_runtime", None)
+            assistant_runtime = getattr(getattr(self, "_app_state", None), "assistant_channel_runtime", None)
             assistant_feishu_ready = bool(
                 assistant_runtime
                 and callable(getattr(assistant_runtime, "has_targets", None))

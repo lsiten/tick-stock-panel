@@ -15,6 +15,7 @@ import polars as pl
 import pytest
 
 from app.market_time import CN_TZ
+from app.services import alert_store
 from app.strategy import paper, paper_auto
 from app.tickflow.repository import DataStore, KlineRepository
 
@@ -86,6 +87,226 @@ def test_next_open_placed_before_open_fills_same_day_open(data_dir, monkeypatch)
     assert paper.settle_day(data_dir, DAY.isoformat())["filled"] == 1
     got = paper.get_order(data_dir, order["id"])
     assert got["fill_price"] == pytest.approx(paper.apply_slippage(10.2, "buy", 5.0))
+
+
+@pytest.mark.parametrize("opening", [None, 11.0], ids=["missing-open", "limit-up"])
+def test_repeated_settlement_uses_one_postponement_per_session(data_dir, monkeypatch, opening):
+    repo = KlineRepository(DataStore(data_dir))
+    repo.append_daily(_frame(SYM, [BARS[1]]).with_columns(
+        pl.lit(opening, dtype=pl.Float64).alias("open"),
+    ))
+    _freeze(monkeypatch, DAY, time(8))
+    paper.create_account(data_dir, 10_000, slippage_bps=0, queue_limit_orders=True)
+    order, error = paper.create_order(data_dir, SYM, "buy", qty=100, order_type="next_open")
+    assert order is not None, error
+
+    _freeze(monkeypatch, NEXT, time(16))
+    for _ in range(paper.MAX_POSTPONE_DAYS + 1):
+        paper.settle_day(data_dir, DAY.isoformat())
+    pending = paper.get_order(data_dir, order["id"])
+    assert pending["status"] == "pending"
+    assert pending["postponed"] == 1
+
+    assert paper.settle_day(data_dir, NEXT.isoformat())["filled"] == 1
+    assert paper.get_order(data_dir, order["id"])["fill_price"] == pytest.approx(10.5)
+
+
+def test_missing_open_can_be_retried_after_quote_repair(data_dir, monkeypatch):
+    repo = KlineRepository(DataStore(data_dir))
+    repo.append_daily(_frame(SYM, [BARS[1]]).with_columns(
+        pl.lit(None, dtype=pl.Float64).alias("open"),
+    ))
+    _freeze(monkeypatch, DAY, time(8))
+    paper.create_account(data_dir, 10_000, slippage_bps=0)
+    order, error = paper.create_order(data_dir, SYM, "buy", qty=100, order_type="next_open")
+    assert order is not None, error
+    paper.settle_day(data_dir, DAY.isoformat())
+
+    repo.append_daily(_frame(SYM, [BARS[1]]))
+    assert paper.settle_day(data_dir, DAY.isoformat())["filled"] == 1
+    assert paper.get_order(data_dir, order["id"])["fill_price"] == pytest.approx(10.2)
+
+
+def test_missing_open_does_not_age_order_submitted_after_open(data_dir, monkeypatch):
+    repo = KlineRepository(DataStore(data_dir))
+    repo.append_daily(_frame(SYM, [BARS[1]]).with_columns(
+        pl.lit(None, dtype=pl.Float64).alias("open"),
+    ))
+    _freeze(monkeypatch, DAY, time(14))
+    paper.create_account(data_dir, 10_000)
+    order, error = paper.create_order(data_dir, SYM, "buy", qty=100, order_type="next_open")
+    assert order is not None, error
+
+    paper.settle_day(data_dir, DAY.isoformat())
+    assert paper.get_order(data_dir, order["id"])["postponed"] == 0
+
+
+@pytest.mark.parametrize("missing", ["open", "close"])
+def test_target_open_and_close_valuation_use_independent_prices(data_dir, monkeypatch, missing):
+    repo = KlineRepository(DataStore(data_dir))
+    bar = _frame(SYM, [BARS[-1]]).with_columns(pl.lit(None, dtype=pl.Float64).alias(missing))
+    repo.append_daily(bar)
+
+    _freeze(monkeypatch, DAY, time(8))
+    paper.create_account(data_dir, 10_000, slippage_bps=0)
+    first, error = paper.create_order(data_dir, SYM, "buy", qty=100, order_type="next_open")
+    assert first is not None, error
+    paper.settle_day(data_dir, DAY.isoformat())
+
+    _freeze(monkeypatch, DAY, time(16))
+    order, error = paper.create_order(
+        data_dir, SYM, "buy", qty=100, order_type="next_open",
+        open_window=paper.OpenOrderWindow(NEXT, 11.0),
+    )
+    assert order is not None, error
+    settled = paper.settle_day(data_dir, NEXT.isoformat())
+    outcome = paper.get_order(data_dir, order["id"])
+
+    if missing == "open":
+        assert outcome["status"] == "expired"
+        assert outcome["reason"] == "指定交易日缺少有效开盘价"
+        assert settled["nav"]["mv"] == pytest.approx(100 * 10.9)
+        assert settled["nav"]["missing_price_count"] == 0
+    else:
+        assert outcome["status"] == "filled"
+        assert outcome["fill_price"] == pytest.approx(10.5)
+        assert settled["nav"]["missing_price_count"] == 1
+
+
+@pytest.mark.parametrize(
+    ("cash", "bps", "ceiling", "can_fill"),
+    [
+        (2009.99, 0, None, False),
+        (2010, 0, None, True),
+        (2019.99, 50, None, False),
+        (2074.99, 50, 10.6, False),
+    ],
+)
+def test_earlier_buy_reserves_priced_cost_before_newer_intraday_fill(
+    data_dir, monkeypatch, cash, bps, ceiling, can_fill,
+):
+    _freeze(monkeypatch, DAY, time(8))
+    paper.create_account(data_dir, cash, slippage_bps=bps)
+    earlier, reason = paper.create_order(
+        data_dir, SYM, "buy", qty=100, ref_price=10, order_type="next_open",
+        open_window=paper.OpenOrderWindow(NEXT, ceiling),
+    )
+    assert earlier is not None, reason
+    _freeze(monkeypatch, DAY, time(10))
+    newer, reason = paper.create_order(data_dir, SYM, "buy", qty=100, ref_price=10)
+    assert newer is not None, reason
+
+    events = paper.evaluate_intraday(data_dir, {SYM: 10.0})
+    assert len(events) == int(can_fill)
+    outcome = paper.get_order(data_dir, newer["id"])
+    if can_fill:
+        assert outcome["status"] == "filled"
+    else:
+        assert outcome["status"] == "expired"
+        assert "被更早的待成交买入单占用" in outcome["reason"]
+        assert paper.settle_day(data_dir, NEXT.isoformat())["filled"] == 1
+        assert paper.get_order(data_dir, earlier["id"])["status"] == "filled"
+
+
+@pytest.mark.parametrize("side", ["buy", "sell"])
+@pytest.mark.parametrize("elapsed", [False, True])
+def test_scoped_order_reserves_resources_only_through_its_session(data_dir, monkeypatch, side, elapsed):
+    _freeze(monkeypatch, DAY, time(10))
+    paper.create_account(data_dir, 1500, slippage_bps=0)
+    if side == "sell":
+        entry, reason = paper.create_order(data_dir, SYM, "buy", qty=100, ref_price=10)
+        assert entry is not None, reason
+        assert len(paper.evaluate_intraday(data_dir, {SYM: 10.0})) == 1
+    earlier, reason = paper.create_order(
+        data_dir, SYM, side, qty=100, ref_price=10, order_type="next_open",
+        open_window=paper.OpenOrderWindow(NEXT),
+    )
+    assert earlier is not None, reason
+
+    current = NEXT + timedelta(days=3) if elapsed else NEXT
+    _freeze(monkeypatch, current, time(10))
+    later, reason = paper.create_order(data_dir, SYM, side, qty=100, ref_price=10)
+    if not elapsed and side == "sell":
+        assert later is None and reason and "已有待成交卖出" in reason
+        return
+
+    assert later is not None, reason
+    fills = paper.evaluate_intraday(data_dir, {SYM: 10.0})
+    assert len(fills) == int(elapsed)
+    assert paper.get_order(data_dir, later["id"])["status"] == ("filled" if elapsed else "expired")
+    if elapsed:
+        assert paper.settle_day(data_dir, current.isoformat())["expired"] == 1
+        assert paper.get_order(data_dir, earlier["id"])["status"] == "expired"
+
+
+def test_elapsed_order_keeps_reservation_if_fill_was_written_before_interruption(data_dir, monkeypatch):
+    _freeze(monkeypatch, DAY, time(16))
+    paper.create_account(data_dir, 1500, slippage_bps=0)
+    earlier, reason = paper.create_order(
+        data_dir, SYM, "buy", qty=100, ref_price=10.5, order_type="next_open",
+        open_window=paper.OpenOrderWindow(NEXT),
+    )
+    assert earlier is not None, reason
+    append_fill = paper._append_fill
+
+    def interrupt_after_write(*args):
+        append_fill(*args)
+        raise OSError("账务更新中断")
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(paper, "_append_fill", interrupt_after_write)
+        with pytest.raises(OSError, match="账务更新中断"):
+            paper.settle_day(data_dir, NEXT.isoformat())
+
+    current = NEXT + timedelta(days=3)
+    _freeze(monkeypatch, current, time(10))
+    later, reason = paper.create_order(data_dir, SYM, "buy", qty=100, ref_price=10)
+    assert later is not None, reason
+    assert paper.evaluate_intraday(data_dir, {SYM: 10.0}) == []
+    assert paper.get_order(data_dir, later["id"])["status"] == "expired"
+    paper.settle_day(data_dir, current.isoformat())
+    assert paper.get_order(data_dir, earlier["id"])["status"] == "filled"
+    assert paper.get_account(data_dir)["cash"] == 445
+
+
+@pytest.mark.parametrize("order_type", ["close", "market"])
+@pytest.mark.parametrize("interrupt_at", ["ledger", "cash"])
+def test_regular_fill_retry_repairs_cash_and_does_not_repeat(
+    data_dir, monkeypatch, order_type, interrupt_at,
+):
+    _freeze(monkeypatch, DAY, time(10))
+    paper.create_account(data_dir, 10_000, slippage_bps=0)
+    order, reason = paper.create_order(
+        data_dir, SYM, "buy", qty=100, ref_price=10, order_type=order_type,
+    )
+    assert order is not None, reason
+
+    def execute():
+        if order_type == "market":
+            return paper.evaluate_intraday(data_dir, {SYM: 10.0})
+        return paper.settle_day(data_dir, DAY.isoformat())
+
+    append_fill = paper._append_fill
+
+    def interrupt(*args):
+        if interrupt_at == "ledger":
+            append_fill(*args)
+        raise OSError("写入中断")
+
+    with monkeypatch.context() as patch:
+        name = "_append_fill" if interrupt_at == "ledger" else "save_account"
+        patch.setattr(paper, name, interrupt)
+        with pytest.raises(OSError, match="写入中断"):
+            execute()
+
+    execute()
+    fills = paper.load_fills(data_dir)
+    assert len(fills) == 1
+    assert paper.get_order(data_dir, order["id"])["status"] == "filled"
+    assert paper.load_positions(data_dir)[SYM]["qty"] == 100
+    assert paper.get_account(data_dir)["cash"] == (8_995 if order_type == "market" else 8_915)
+    alerts = alert_store.list_recent(data_dir, source="paper")
+    assert [event["order_id"] for event in alerts] == [order["id"]]
 
 
 def test_etf_market_order_intraday_waits_for_next_open(data_dir, monkeypatch):

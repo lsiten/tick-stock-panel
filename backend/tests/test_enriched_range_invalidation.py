@@ -165,7 +165,8 @@ def test_range_metadata_is_bounded_and_unknown_changes_reset_it(repo):
     assert repo.get_enriched_generation_snapshot().through(retained_day) == token
     publication = EnrichedPublication(repo.store.data_dir)
     publication.begin()
-    publication.mark_changed()
+    target = repo.store.data_dir / "kline_daily_enriched" / f"date={DAY.isoformat()}" / "part.parquet"
+    publication.remove_parquet(target)
     publication.commit()
     assert repo.get_enriched_generation_snapshot().through(retained_day) != token
 

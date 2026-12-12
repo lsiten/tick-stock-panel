@@ -24,6 +24,9 @@ const PAGE_LABELS: Record<string, string> = {
   '/screener': '策略',
   '/factors': '因子',
   '/backtest': '回测',
+  '/strategy-wiki': '策略 Wiki',
+  '/forecasts': '盘前预测',
+  '/watchlist-actions': '自选操作清单',
   '/stock-analysis': '个股分析',
   '/limit-ladder': '连板梯队',
   '/concept-analysis': '概念板块',
@@ -68,7 +71,7 @@ export function AssistantLauncher(props: AnySlotContext) {
 
   return (
     <>
-      <AssistantFloatingButton />
+      <AssistantFloatingButton hideOnNarrow={['/strategy-wiki', '/forecasts', '/watchlist-actions'].includes(pathname)} />
       {/* Keep the drawer mounted after first use to preserve its exit animation. */}
       {(open || drawerLoaded) && <Suspense fallback={null}><AssistantDrawer /></Suspense>}
     </>

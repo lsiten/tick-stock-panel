@@ -19,21 +19,20 @@ def test_focus_whitespace_is_normalized() -> None:
     assert sanitize_focus("  支撑位\n  多少  ") == "支撑位 多少"
 
 
-def test_trade_wording_is_reframed_instead_of_silently_dropped() -> None:
+def test_trade_question_requests_an_action_and_supporting_evidence() -> None:
     instruction = build_focus_instruction("现在能买吗,目标价多少", report_name="个股分析报告")
 
     assert "用户关注: 现在能买吗,目标价多少" in instruction
     assert "关注重点回应" in instruction
-    assert "不得给出相应操作结论" in instruction
-    assert "关键价位" in instruction
+    assert "直接给出当前操作建议" in instruction
+    assert "触发条件和失效条件" in instruction
 
 
-def test_safe_focus_requires_a_direct_answer_without_extra_warning() -> None:
+def test_price_focus_requires_a_direct_answer() -> None:
     instruction = build_focus_instruction("支撑位多少", report_name="个股分析报告")
 
     assert "用户关注: 支撑位多少" in instruction
     assert "用 2-4 条带具体数据的结论直接回应" in instruction
-    assert "不得给出相应操作结论" not in instruction
 
 
 def test_all_focus_enabled_analyzers_share_the_priority_contract() -> None:

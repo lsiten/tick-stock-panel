@@ -25,7 +25,9 @@ export interface WFFold {
 
 export interface WFSummary {
   n_folds: number
-  compounded_oos_return: number
+  compounded_oos_return: number | null
+  oos_overlap?: boolean
+  oos_path_reason?: string
   avg_is_objective: number | null
   avg_oos_objective: number | null
   degradation: number | null

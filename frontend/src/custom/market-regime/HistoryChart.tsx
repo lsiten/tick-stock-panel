@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
-import * as echarts from 'echarts'
+import * as echarts from '@/lib/echarts'
 import {
   MARKET_PHASE_COLORS, MARKET_PHASE_LABELS, MARKET_PHASE_ORDER,
   REGIME_STATE_COLORS, REGIME_STATE_LABELS, type RegimeRow, type RegimeState,

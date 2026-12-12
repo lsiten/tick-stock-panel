@@ -1,3 +1,8 @@
+import type { ForecastDashboard, ForecastRun, ForecastSettings } from './forecastTypes'
+import type {
+  ActionArm, ActionConfig, ActionDashboard, ActionPlan, ActionPreview, ActionStudy,
+  TradeAttributionResult, WatchlistHoldoutPlan, WatchlistHoldoutSummary, WatchlistReplayRequest, WatchlistReplayResult,
+} from './watchlistActionTypes'
 // 后端 API 客户端 — 全项目统一入口
 //
 // Dev: Vite 按启动脚本解析出的 BACKEND_HOST/BACKEND_PORT 代理 /api
@@ -74,7 +79,7 @@ const COMPUTE_REQUEST_TIMEOUT_MS = 300_000
  *  /day, 后端超时 120s) 必须把这层同步放宽。 */
 const extPullTimeoutMs = (timeoutSeconds?: number) => (timeoutSeconds ?? 30) * 1000 + 10_000
 
-async function request<T>(path: string, init?: RequestOptions): Promise<T> {
+export async function request<T>(path: string, init?: RequestOptions): Promise<T> {
   const { quiet, responseType = 'json', timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS, ...fetchInit } = init ?? {}
   const isFormData = fetchInit.body instanceof FormData
   const headers: Record<string, string> = {}
@@ -3892,6 +3897,59 @@ export const api = {
     ),
   watchlistClear: () =>
     request<{ removed: number }>('/api/watchlist', { method: 'DELETE' }),
+  forecasts: (limit = 60) => request<ForecastDashboard>(`/api/forecasts?limit=${limit}`, { quiet: true }),
+  saveForecastSettings: (settings: ForecastSettings) =>
+    request<ForecastSettings>('/api/forecasts/settings', {
+      method: 'PUT', body: JSON.stringify(settings), quiet: true,
+    }),
+  runForecasts: () =>
+    request<ForecastRun>('/api/forecasts/run', { method: 'POST', quiet: true, timeoutMs: 60_000 }),
+  reconcileForecasts: () =>
+    request<ForecastRun>('/api/forecasts/settle', { method: 'POST', quiet: true }),
+  watchlistActions: (day: string, study = '') => request<ActionDashboard>(
+    `/api/custom/watchlist-actions?${new URLSearchParams({ ...(day && { day }), ...(study && { study }) })}`, { quiet: true },
+  ),
+  previewWatchlistActions: (config: ActionConfig) => request<ActionPreview>('/api/custom/watchlist-actions/preview', {
+    method: 'POST', body: JSON.stringify(config), quiet: true, timeoutMs: 60_000,
+  }),
+  archiveWatchlistActions: () => request<ActionStudy>('/api/custom/watchlist-actions/archive', {
+    method: 'POST', quiet: true,
+  }),
+  updateWatchlistReminder: (options: { enabled: boolean; origin?: string }) => request<{ enabled: boolean; origin: string | null }>(
+    '/api/custom/watchlist-actions/reminder', { method: 'PUT', body: JSON.stringify(options), quiet: true },
+  ),
+  watchlistAttribution: (arm: ActionArm, study: string) => request<TradeAttributionResult>(
+    `/api/custom/watchlist-actions/attribution?${new URLSearchParams({ arm, ...(study && { study }) })}`, { quiet: true },
+  ),
+  runWatchlistReplay: (config: WatchlistReplayRequest) => request<WatchlistReplayResult>('/api/custom/watchlist-actions/replays', {
+    method: 'POST', body: JSON.stringify(config), quiet: true, timeoutMs: 120_000,
+  }),
+  sealWatchlistHoldout: (config: { development_id: string; start: string; end: string }) =>
+    request<WatchlistHoldoutPlan>('/api/custom/watchlist-actions/holdouts', {
+      method: 'POST', body: JSON.stringify(config),
+    }),
+  watchlistHoldouts: (developmentId: string) => request<WatchlistHoldoutSummary[]>(
+    `/api/custom/watchlist-actions/holdouts?development_id=${encodeURIComponent(developmentId)}`, { quiet: true },
+  ),
+  runWatchlistHoldout: (key: string) => request<WatchlistReplayResult>(
+    `/api/custom/watchlist-actions/holdouts/${encodeURIComponent(key)}/run`,
+    { method: 'POST', quiet: true, timeoutMs: 120_000 },
+  ),
+  savedWatchlistReplay: (key: string) => request<WatchlistReplayResult>(
+    `/api/custom/watchlist-actions/replays/${encodeURIComponent(key)}`, { quiet: true },
+  ),
+  rerunWatchlistReplay: (key: string) => request<WatchlistReplayResult>(
+    `/api/custom/watchlist-actions/replays/${encodeURIComponent(key)}/rerun`, { method: 'POST', quiet: true, timeoutMs: 120_000 },
+  ),
+  startWatchlistActions: (config: ActionConfig) => request<ActionStudy>('/api/custom/watchlist-actions/start', {
+    method: 'POST', body: JSON.stringify(config), quiet: true,
+  }),
+  pauseWatchlistActions: (paused: boolean) => request<ActionStudy>('/api/custom/watchlist-actions/pause', {
+    method: 'POST', body: JSON.stringify({ paused }), quiet: true,
+  }),
+  generateWatchlistActions: () => request<ActionPlan>('/api/custom/watchlist-actions/generate', {
+    method: 'POST', quiet: true, timeoutMs: 60_000,
+  }),
   watchlistQuotes: () => request<{ quotes: Quote[] }>('/api/watchlist/quotes'),
   watchlistEnriched: (extColumns?: string, includeEvents = false) =>
     request<{

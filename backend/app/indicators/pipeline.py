@@ -1582,7 +1582,8 @@ def recompute_daily_symbols(
 def run_pipeline(data_dir: Path | None = None,
                  symbols: list[str] | None = None,
                  new_dates_only: bool = False,
-                 on_batch_done: Callable[[int, int], None] | None = None) -> int:
+                 on_batch_done: Callable[[int, int], None] | None = None,
+                 *, refresh_dates: set[str] | None = None) -> int:
     """运行盘后管道; 异常中断时释放尚未写入的发布认领。
 
     真正实现见 _run_pipeline_impl。包装层单独存在, 是为了保证任何异常都
@@ -1593,7 +1594,7 @@ def run_pipeline(data_dir: Path | None = None,
     """
     d = Path(data_dir or settings.data_dir)
     publication = EnrichedPublication(
-        d, "stock", recover=True, claim_wait_s=_PUBLICATION_CLAIM_WAIT_S,
+        d, "stock", recover=True, claim_wait_s=_PUBLICATION_CLAIM_WAIT_S, rebuild=True,
     )
     try:
         return _run_pipeline_impl(
@@ -1601,6 +1602,7 @@ def run_pipeline(data_dir: Path | None = None,
             symbols=symbols,
             new_dates_only=new_dates_only,
             on_batch_done=on_batch_done,
+            refresh_dates=refresh_dates,
             publication=publication,
         )
     except BaseException:
@@ -1613,6 +1615,7 @@ def _run_pipeline_impl(data_dir: Path | None = None,
                        new_dates_only: bool = False,
                        on_batch_done: Callable[[int, int], None] | None = None,
                        *,
+                       refresh_dates: set[str] | None = None,
                        publication: EnrichedPublication) -> int:
     """运行盘后管道:读 kline_daily + adj_factor → 前复权 + 计算存储列 → 写 enriched。
 
@@ -1666,7 +1669,9 @@ def _run_pipeline_impl(data_dir: Path | None = None,
         # 1. 找出 daily 有但 enriched 还没有的日期
         enriched_dates = set()
         if enriched_base.exists():
-            enriched_dates = {p.stem.split("=")[1] for p in enriched_base.glob("date=*")}
+            enriched_dates = {p.stem.split("=")[1] for p in enriched_base.glob("date=*")
+                              if any(p.glob("*.parquet"))}
+        enriched_dates.difference_update(refresh_dates or ())
 
         # 读新增日期的 daily 数据 (所有标的)
         new_date_dirs = sorted(

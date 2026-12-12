@@ -80,6 +80,38 @@ def test_extension_registers_routes_via_loader() -> None:
     assert items and {"id", "label", "prompt"} <= set(items[0])
 
 
+async def test_chat_separates_page_data_and_resolves_tool_details(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict[str, Any] = {}
+    script = [
+        {"tool_calls": [{"id": "details", "name": "describe_tools",
+                         "arguments": '{"names":["get_stock_daily","missing_tool"]}'}]},
+        {"text_pieces": ["已读取工具契约。"]},
+    ]
+    monkeypatch.setattr(chat_service, "ai_configured", lambda: True)
+    monkeypatch.setattr(chat_service, "is_codex_cli_provider", lambda: True)
+    monkeypatch.setattr(chat_service, "stream_codex_round", _stream_script(script, captured))
+    events = await _collect(await _drain(chat_service.chat_stream(
+        history=[{"role": "user", "content": "这只股的日K参数是什么？"}],
+        context={"page": "audit-marker\ninvalid-page", "symbol": "000400.SZ"},
+    )))
+
+    system, page_data, question = captured["messages"][0]
+    assert "audit-marker" not in system["content"] and "000400.SZ" not in system["content"]
+    assert page_data["role"] == "user"
+    assert json.loads(page_data["content"]) == {"页面上下文": {"symbol": "000400.SZ"}}
+    assert question["content"] == "这只股的日K参数是什么？"
+    compact = next(s["function"] for s in captured["schemas"] if s["function"]["name"] == "get_stock_daily")
+    detail_reply = captured["messages"][1][-1]
+    assert detail_reply["role"] == "tool" and detail_reply["tool_call_id"] == "details"
+    answer = json.loads(detail_reply["content"])
+    assert answer["ok"] and answer["result"]["unknown"] == ["missing_tool"]
+    full = answer["result"]["tools"][0]
+    assert full["name"] == "get_stock_daily"
+    assert full["parameters"]["properties"]["symbol"]["description"]
+    assert compact["parameters"]["properties"]["symbol"] == {"type": "string"}
+    assert [event["type"] for event in events] == ["tool_call", "tool_result", "delta", "done"]
+
+
 async def test_chat_stream_fails_closed_without_key(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(chat_service, "ai_configured", lambda: False)
     monkeypatch.setattr(chat_service, "is_codex_cli_provider", lambda provider=None: True)
@@ -184,10 +216,11 @@ async def test_chat_stream_emits_tool_events_in_order(monkeypatch: pytest.Monkey
     assert events[2]["content"] == "你共有 "
     assert events[3]["content"] == "2 个策略。"
 
-    # 传给模型的 system prompt 注入了上下文; schema 含核心与本地两类工具。
-    system = captured["messages"][0][0]
+    system, page_data, user_message = captured["messages"][0]
     assert system["role"] == "system"
-    assert "自选" in system["content"]
+    assert page_data["role"] == "user"
+    assert json.loads(page_data["content"]) == {"页面上下文": {"page": "自选"}}
+    assert user_message["content"] == "我有哪些策略?"
     schema_names = {s["function"]["name"] for s in captured["schemas"]}
     assert "run_backtest" in schema_names
     assert "get_market_overview" in schema_names

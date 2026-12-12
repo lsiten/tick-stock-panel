@@ -30,6 +30,10 @@ const screenerCachedPrefix = ['screener-cached'] as const
 const candleEventKey = (enabled: boolean) => enabled ? ['events'] as const : [] as const
 
 export const QK = {
+  strategyWiki: ['strategy-wiki'] as const,
+  forecasts: ['forecasts'] as const,
+  watchlistActions: ['watchlist-actions'] as const,
+  assistantChannels: ['assistant-channels'] as const,
   engineJobsRoot: ['engine-jobs'] as const,
   engineInputs: ['engine-jobs', 'inputs'] as const,
   enginePriceViews: ['engine-jobs', 'price-views'] as const,
