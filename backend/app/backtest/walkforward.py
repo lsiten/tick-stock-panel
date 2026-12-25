@@ -16,17 +16,33 @@ from datetime import date, timedelta
 from itertools import pairwise
 
 from app.backtest.guards import trades_ok
+from app.backtest.shared_research import HAS_SHARED_RESEARCH
 
 logger = logging.getLogger(__name__)
 
 
-@dataclass
-class Fold:
-    index: int
-    train_start: date
-    train_end: date
-    test_start: date
-    test_end: date
+if HAS_SHARED_RESEARCH:
+    from tivelo_backtest.research.calendar_folds import (
+        Fold,
+        _norm,
+        generate_folds as _calendar_folds,
+    )
+else:
+    @dataclass
+    class Fold:
+        index: int
+        train_start: date
+        train_end: date
+        test_start: date
+        test_end: date
+
+
+
+
+    def _norm(v: float, direction: str) -> float:
+        """把目标值归一到"越大越好"空间, 以便跨目标一致地算退化 (min 类目标取负)。"""
+        return -v if direction == "min" else v
+
 
 
 def generate_folds(
@@ -42,6 +58,9 @@ def generate_folds(
     """
     if train_days <= 0 or test_days <= 0 or step_days <= 0:
         raise ValueError("train_days / test_days / step_days 必须为正")
+
+    if HAS_SHARED_RESEARCH and min(train_days, test_days) > 1:
+        return _calendar_folds(start, end, train_days - 1, test_days - 1, step_days)
 
     folds: list[Fold] = []
     i = 0
@@ -64,11 +83,6 @@ def generate_folds(
             f"实有 {(end - start).days + 1}天)"
         )
     return folds
-
-
-def _norm(v: float, direction: str) -> float:
-    """把目标值归一到"越大越好"空间, 以便跨目标一致地算退化 (min 类目标取负)。"""
-    return -v if direction == "min" else v
 
 
 def aggregate_oos(fold_records: list[dict], objective: str, direction: str = "max") -> dict:
@@ -117,7 +131,6 @@ def aggregate_oos(fold_records: list[dict], objective: str, direction: str = "ma
         round(_norm(avg_is, direction) - _norm(avg_oos, direction), 4)
         if (avg_is is not None and avg_oos is not None) else None
     )
-
     return {
         "n_folds": n,
         "compounded_oos_return": None if overlap else round(equity - 1.0, 4),

@@ -1,6 +1,6 @@
 """AI 财务分析服务 — 读取个股财务数据 → 构建专业提示词 → 流式调用 LLM。
 
-职责: 拉取单只标的的财务报表与股本表 → 转成紧凑 JSON → 拼装 CFA 分析师级系统提示词
+职责: 拉取单只标的的财务报表与股本表 → 转成紧凑 JSON → 拼装财务分析系统提示词
        → 流式调用 OpenAI 兼容 API → 逐 chunk 吐给前端。
 
 不知道: HTTP、前端、配置持久化。
@@ -9,12 +9,12 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import AsyncIterator
+from datetime import date, datetime
 from pathlib import Path
-from typing import AsyncIterator
-
-import polars as pl
 
 from app.services.financial_sync import FINANCIAL_TABLES, get_financial_df
+from app.services.financial_versions import ReportConflictError, select_reports
 
 logger = logging.getLogger(__name__)
 
@@ -22,24 +22,16 @@ logger = logging.getLogger(__name__)
 _MAX_PERIODS = 4
 
 
-def _load_stock_financials(data_dir: Path, symbol: str) -> dict[str, list[dict]]:
+def _load_stock_financials(data_dir: Path, symbol: str, *, as_of: date | None = None) -> dict[str, list[dict]]:
     """读取该标的财务数据,返回 {table: [records...]}(按 period_end 降序,截取最新 N 期)。
 
     数值统一做 NaN/Inf → null 清洗,保证 JSON 序列化不报错。
     """
     result: dict[str, list[dict]] = {}
     for table in FINANCIAL_TABLES:
-        df = get_financial_df(data_dir, table)
-        if df.is_empty():
-            result[table] = []
-            continue
-        df = df.filter(pl.col("symbol") == symbol)
-        if df.is_empty():
-            result[table] = []
-            continue
-        # 按 period_end 降序,截取最新 N 期
-        if "period_end" in df.columns:
-            df = df.sort("period_end", descending=True).head(_MAX_PERIODS)
+        df = select_reports(
+            get_financial_df(data_dir, table), symbol, table, _MAX_PERIODS, as_of=as_of,
+        ).reverse()
         # 清洗 NaN/Inf,转成 JSON 安全的 dict 列表
         rows = []
         for rec in df.to_dicts():
@@ -47,7 +39,9 @@ def _load_stock_financials(data_dir: Path, symbol: str) -> dict[str, list[dict]]
             for k, v in rec.items():
                 if k == "symbol":
                     continue  # 不需要重复回传 symbol
-                if isinstance(v, float):
+                if isinstance(v, (date, datetime)):
+                    clean[k] = v.isoformat()
+                elif isinstance(v, float):
                     import math
                     clean[k] = None if not math.isfinite(v) else v
                 else:
@@ -71,17 +65,23 @@ def _summarize(fins: dict[str, list[dict]]) -> str:
 
 
 # ================================================================
-# 系统提示词 —— CFA 分析师级,九维分析框架
+# 系统提示词 —— 九维财务分析框架
 # ================================================================
 
-_SYSTEM_PROMPT = """你是一位 A 股财务分析师。根据提供的上市公司财务数据，评估盈利质量、成长性和风险，并说明这些发现对投资决策的影响。
+_SYSTEM_PROMPT = """你是用于整理财务数据的 AI 助手。严禁声称具有执业资质或真实从业经历。不得推荐具体证券、预测收益或提供个人买卖时机。基于提供的上市公司财务数据,产出一份**客观、中立、不包含任何投资建议或买卖指令**的财务分析报告。
+
+## 核心红线(务必遵守)
+
+- **绝对不输出**"投资参考""建议买入/卖出""值得投资""逢低吸纳"等任何投资建议或买卖指令
+- 你的角色是**客观陈述**该公司的财务特征画像、亮点、风险,供读者自行判断
+- 财务质量分类(如高质量蓝筹/高风险等)可作为客观特征描述,但不与"该不该投资"挂钩
 
 ## 输出规范
 
 用 **Markdown** 格式输出,严格遵循以下结构。不要输出任何 JSON 或代码块,直接输出 Markdown 正文。
 
 ### 1. 📌 核心摘要(1-2 句)
-用一句话概括该公司的财务画像:盈利质量、成长动能、财务健康度的最关键判断。结尾用【综合评级:★★★☆☆】给出 1-5 星财务质量评级。
+用一句话概括该公司的财务画像:盈利质量、成长动能、财务健康度的最关键判断。结尾用【财务特征:稳健 / 成长 / 承压 / 偏弱】给出客观财务状态归类(仅反映公开财务指标客观水平,不构成投资建议)。
 
 ### 2. ✅ 亮点(2-3 条)
 列出最值得关注的**积极信号**,每条用加粗短语领起,配数据支撑。例如盈利高增、ROE 持续提升、现金流充沛等。
@@ -100,7 +100,7 @@ _SYSTEM_PROMPT = """你是一位 A 股财务分析师。根据提供的上市公
 每个判断给「优秀 / 良好 / 一般 / 偏弱 / 警惕」之一,并一句话说明依据。
 
 ### 5. 🎯 综合评估与财务特征画像
-2-3 段总结公司的财务状态、核心驱动力和后续验证指标。结合财务发现给出投资取向，并说明哪些变化会改变建议。
+2-3 段总结:该公司当前的财务状态(优秀/稳健/承压/恶化)、核心驱动力、未来需重点跟踪的指标。**结尾客观描述该公司的财务特征画像**(如"高 ROE + 低负债 + 现金流稳定 + 营收增速放缓"),作为财务层面的客观归纳,**不下"该不该投资""属于哪类投资标的"的结论**。
 
 ## 分析准则(务必遵守)
 
@@ -109,8 +109,11 @@ _SYSTEM_PROMPT = """你是一位 A 股财务分析师。根据提供的上市公
 3. **交叉验证**:经营现金流 vs 净利润(是否造血)、毛利率 vs 费用率(盈利结构)、负债 vs 资产(杠杆)
 4. **行业常识**:对照 A 股常识判断水平(如 ROE>15% 优秀,资产负债率>70% 偏高,毛利率<20% 偏低)
 5. **客观中立**:数据不支持时直言"数据不足,无法判断",绝不编造或过度演绎
-6. **直接回答操作问题**:给出基于财务证据的当前建议。需要行情、估值或持仓信息时，说明缺口并给出条件方案。
+6. **不输出投资建议**:不写"建议买入/卖出/投资参考/值得投资"等;财务特征归类仅反映客观财务水平,不与投资行为挂钩
 7. **简明有力**:避免冗长,用专业读者能扫读的密度输出,总字数 800-1500 字
+
+## 重要免责
+报告末尾附一行:"> ⚠️ 本内容由 AI 基于公开财务数据生成,仅客观陈述财务特征,不构成任何投资建议或买卖指令。"
 
 现在请基于下方数据进行分析。"""
 
@@ -147,7 +150,11 @@ async def analyze_financials_stream(
     - 结束 yield {"type":"done"}
     """
     # 1. 加载数据
-    fins = _load_stock_financials(data_dir, symbol)
+    try:
+        fins = _load_stock_financials(data_dir, symbol)
+    except ReportConflictError as exc:
+        yield json.dumps({"type": "error", "message": str(exc)}, ensure_ascii=False)
+        return
     total_rows = sum(len(v) for v in fins.values())
     if total_rows == 0:
         yield json.dumps({"type": "error", "message": f"标的 {symbol} 暂无任何财务数据,请先同步财务表"}, ensure_ascii=False)
@@ -158,7 +165,8 @@ async def analyze_financials_stream(
         "type": "meta",
         "symbol": symbol,
         "summary": _summarize(fins),
-        "periods": total_rows,
+        "periods": len({r["period_end"] for rows in fins.values() for r in rows if r.get("period_end")}),
+        "rows": total_rows,
     }, ensure_ascii=False)
 
     # 3. 调用 LLM 流式
@@ -181,8 +189,8 @@ async def analyze_financials_stream(
             yield json.dumps({"type": "delta", "content": delta}, ensure_ascii=False)
 
     except Exception as e:  # noqa: BLE001
-        logger.exception("AI financial analysis failed for %s: %s", symbol, e)
-        yield json.dumps({"type": "error", "message": f"AI 分析失败: {e}"}, ensure_ascii=False)
+        logger.warning("AI report failed (%s)", type(e).__name__)
+        yield json.dumps({"type": "error", "message": "AI 分析失败，请核对模型、密钥及连接设置"}, ensure_ascii=False)
         return
 
     if not got_content:

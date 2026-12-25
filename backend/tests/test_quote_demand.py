@@ -113,21 +113,22 @@ def test_custom_targeted_quotes_follow_asset_route_without_duplicate_stock_fetch
 
 def test_partial_quotes_merge_both_raw_and_enriched_instead_of_replacing(market, monkeypatch):
     service, _, _ = market
-    # Exercise the real publication path, isolated from the market worker.
-    del service._process_full_market_records
+    # Remove the fixture's stub through monkeypatch so teardown can undo both operations.
+    monkeypatch.delattr(service, "_process_full_market_records")
     repo = service._repo
     writes = []
     repo.merge_live_daily_asset = lambda asset, frame: writes.append(("raw", asset))
     repo.flush_live_daily = Mock(side_effect=AssertionError("partial stock must merge"))
     repo.flush_live_daily_asset = Mock(side_effect=AssertionError("partial ETF must merge"))
-    monkeypatch.setattr(service, "_flush_live_enriched", lambda frame, extra, *, asset_type, merge=False: writes.append(("enriched", asset_type, merge)))
+    monkeypatch.setattr(service, "_flush_live_enriched", lambda frame, extra, *, asset_type, merge=False, persist=True: writes.append(("enriched", asset_type, merge, persist)))
     monkeypatch.setattr(service, "_broadcast_quote_updated", lambda: None)
     monkeypatch.setattr(service, "_update_volume_delta", lambda *a: None)
     monkeypatch.setattr(quote_service, "_persist_last_fetch", lambda *a: None)
     rows = [{"symbol": s, "last_price": 10., "open": 10., "high": 11., "low": 9., "volume": 100.}
             for s in ["600519.SH", "159558.SZ"]]
     service._process_full_market_records(rows, t0=0., now_ts=0., partial_assets={"stock", "etf"})
-    assert writes == [("raw", "stock"), ("raw", "etf"), ("enriched", "stock", True), ("enriched", "etf", True)]
+    assert writes == [("enriched", "stock", True, False), ("enriched", "etf", True, False),
+                      ("raw", "etf"), ("raw", "stock")]
 
 
 def test_subscription_api_only_registers_and_validates_no_inline_fetch(market):

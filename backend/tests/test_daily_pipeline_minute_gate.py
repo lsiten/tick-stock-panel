@@ -86,6 +86,8 @@ def test_minute_stage_gate_routes_by_provider(tmp_path, monkeypatch, provider, e
 def test_pipeline_preserves_one_alert_per_fill_across_intraday_and_close(tmp_path, monkeypatch):
     day = date(2026, 9, 28)
     monkeypatch.setattr(daily_pipeline, "cn_today", lambda: day)
+    monkeypatch.setattr(daily_pipeline, "cn_now", lambda: datetime.combine(day, time(16), CN_TZ))
+    monkeypatch.setattr(paper, "has_settlement_prices", lambda *_: True)
     monkeypatch.setattr(paper, "cn_today", lambda: day)
     monkeypatch.setattr(paper, "cn_now", lambda: datetime.combine(day, time(10), CN_TZ))
     monkeypatch.setattr(paper, "read_daily_bar", lambda *_: {"open": 10.0, "close": 10.0})
