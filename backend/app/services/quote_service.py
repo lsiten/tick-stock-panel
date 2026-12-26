@@ -52,7 +52,7 @@ SOURCE_LABELS = {
     "strategy": "策略", "signal": "信号", "price": "价格",
     "market": "异动", "ladder": "连板梯队", "sector": "板块",
     "volume_delta": "放量", "abnormal": "异动", "date": "日期提醒",
-    "paper": "模拟盘",
+    "paper": "模拟盘", "holding": "持仓分析",
 }
 
 # final 定版确认容差: 快照时间戳允许早于边界 5s 内 (供应商时间戳精度不一)
@@ -100,6 +100,9 @@ def shutdown_delivery_executors() -> None:
     """
     _WEBHOOK_EXECUTOR.shutdown(wait=False, cancel_futures=True)
     _SYSNOTIFY_EXECUTOR.shutdown(wait=False, cancel_futures=True)
+    from app.services import holding_watch
+
+    holding_watch.shutdown()
 
 
 def _deliver_feishu_alert(
@@ -337,6 +340,7 @@ class QuoteService:
         self._interval = self.DEFAULT_INTERVAL
         self._thread: threading.Thread | None = None
         self._repo = None          # 延迟注入, 避免循环导入
+        self.holding_watch = None
         # SSE 订阅者集合: 每个 /stream 连接一个 QuoteSubscriber, 事件广播到所有订阅者
         self._subscribers: set[QuoteSubscriber] = set()
         # A process identity prevents revision collisions after a server restart.
@@ -524,8 +528,21 @@ class QuoteService:
     def set_repo(self, repo) -> None:
         """注入 KlineRepository, 用于实时落盘。"""
         self._repo = repo
+        if getattr(getattr(repo, "store", None), "data_dir", None) is not None:
+            from app.services.holding_watch import HoldingWatch
+
+            self.holding_watch = HoldingWatch(
+                repo, self._publish_holding_alerts, lambda: getattr(self._app_state, "capabilities", None),
+            )
+        else:
+            self.holding_watch = None
         self._etf_history_cache = None
         self._index_history_cache = None
+
+    def _publish_holding_alerts(self, events: list[dict]) -> None:
+        # This stream is deliberately isolated from rule_events (which can drive paper orders).
+        self.push_alerts(events)
+        self._maybe_send_system_notifications(events)
 
     def set_app_state(self, app_state) -> None:
         """注入 FastAPI app.state, 用于获取 strategy_monitor 等单例。"""
@@ -748,6 +765,8 @@ class QuoteService:
         if not self._repo or not getattr(self._repo, "store", None):
             return result
         wanted = self._quote_demand.symbols(self._repo.store.data_dir)
+        if getattr(self, "holding_watch", None) is not None:
+            wanted.update(self.holding_watch.symbols())
         indices = self._repo.get_index_symbol_set()
         etf = self._repo.get_etf_instruments()
         etfs = set(etf["symbol"].to_list()) if not etf.is_empty() and "symbol" in etf.columns else set()
@@ -907,6 +926,8 @@ class QuoteService:
         # 离锁执行结果不变; 时序不变式 (enriched 替换后才评估) 仍由调用顺序保证。
         if snapshot is not None:
             with self._evaluate_lock:
+                if getattr(self, "holding_watch", None) is not None:
+                    self.holding_watch.offer(*snapshot, final=final)
                 self._evaluate_monitors(*snapshot)
         return updated
 

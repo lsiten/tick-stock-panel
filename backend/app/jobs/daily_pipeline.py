@@ -789,6 +789,14 @@ def run_now(
             stage_errors.append(f"compute_mainline: {e}")
             skipped.append("mainline")
 
+    # Per-symbol closing quotes can still be auction snapshots. Recheck once the
+    # selected provider has published daily bars, entirely outside paper settlement.
+    if cn_now().date() == today:
+        quotes = getattr(_get_app_state(), "quote_service", None)
+        watch = getattr(quotes, "holding_watch", None)
+        if watch is not None:
+            watch.offer(settled=True)
+
     # Step 2.8: 模拟盘结算: ETF 登记权益 → 顺延单撮合 → 股票除权及 ETF 红利到账 → 定版净值。
     # 幂等: 重跑同日不会重复成交/二次除权 (订单状态与 corp_action 台账守卫)。
     # 必须在日K/除权同步之后, 才能读到当日 raw OHLC 与因子。核心账务不受

@@ -288,16 +288,17 @@ def _post_wecom(webhook_url: str, payload: dict) -> bool:
                 data = resp.json()
                 if isinstance(data, dict):
                     # errcode=0 表示成功; 45009=频率限制, 其它非零=业务失败
-                    if data.get("errcode") == 0:
+                    if type(data.get("errcode")) is int and data["errcode"] == 0:
                         return True
-                    logger.warning("企业微信推送业务失败: %s", data)
+                    logger.warning("企业微信未确认接收")
                     return False
             except ValueError:
-                return True
-        logger.warning("企业微信推送 HTTP %s: %s", resp.status_code, resp.text[:200])
+                logger.warning("企业微信返回无效回执")
+                return False
+        logger.warning("企业微信推送未获成功回执，HTTP %s", resp.status_code)
         return False
     except Exception as e:  # noqa: BLE001
-        logger.warning("企业微信 Webhook 推送失败: %s", e)
+        logger.warning("企业微信 Webhook 推送失败 (%s)", type(e).__name__)
         return False
 
 
@@ -317,7 +318,7 @@ def send_wecom(webhook_url: str, title: str, body: str) -> bool:
     if not is_valid_wecom_url(webhook_url):
         return False
 
-    text = _truncate(f"{title}\n{body}".strip())
+    text = _truncate_to_bytes(f"{title}\n{body}", 2048, _WECOM_TRUNCATED_HINT)
     if not text:
         return False
 

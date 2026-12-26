@@ -1,4 +1,5 @@
 import type { ForecastDashboard, ForecastRun, ForecastSettings } from './forecastTypes'
+import type { HoldingPlan, HoldingReport, HoldingStatus } from './holdingWatchTypes'
 import type {
   ActionArm, ActionConfig, ActionDashboard, ActionPlan, ActionPreview, ActionStudy,
   TradeAttributionResult, WatchlistHoldoutPlan, WatchlistHoldoutSummary, WatchlistReplayRequest, WatchlistReplayResult,
@@ -5609,6 +5610,19 @@ export const api = {
   // ===== Lots (批次登记, 页面名"持仓提醒"; 保存/删除自动同步监控规则) =====
   lotsList: () =>
     request<{ lots: Lot[] }>('/api/lots'),
+
+  holdingStatus: () =>
+    request<HoldingStatus>('/api/lots/watch', { quiet: true }),
+
+  holdingSave: (plan: HoldingPlan, revision: string) =>
+    request<HoldingStatus>('/api/lots/watch', {
+      method: 'PUT', body: JSON.stringify({ plan, revision }), quiet: true,
+    }),
+
+  holdingPreview: (plan: HoldingPlan) =>
+    request<HoldingReport>('/api/lots/watch/preview', {
+      method: 'POST', body: JSON.stringify(plan), quiet: true,
+    }),
 
   lotSave: (lot: Lot) =>
     request<{ ok: boolean; lot: Lot }>('/api/lots', {

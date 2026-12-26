@@ -14,6 +14,7 @@ import { DateShortcuts } from '@/components/DateShortcuts'
 import { StockPreviewDialog } from '@/components/StockPreviewDialog'
 import { toNavItems } from '@/lib/listNav'
 import { boardTag } from '@/components/stock-table/primitives'
+import { HoldingWatch } from './HoldingWatch'
 
 const emptyDraft = (): Lot => ({
   id: '',
@@ -94,6 +95,7 @@ export function Lots() {
     mutationFn: api.lotDelete,
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: QK.lots })
+      qc.invalidateQueries({ queryKey: QK.holdingWatch })
       qc.invalidateQueries({ queryKey: QK.monitorRules })
       setConfirmId(null)
     },
@@ -114,11 +116,12 @@ export function Lots() {
 
   return (
     <div className="flex flex-col h-full">
-      <PageHeader title="持仓提醒" subtitle="记录个股 / ETF 买入批次, 自动生成止盈止损 / 到期监控规则" />
-      <div className="flex-1 min-h-0 px-5 py-4">
+      <PageHeader title="持仓提醒" subtitle="先核对实际成交，再看组合风险与减补仓提醒" />
+      <div className="flex-1 min-h-0 overflow-y-auto px-3 py-4 sm:px-5">
         <div className="mx-auto max-w-5xl space-y-4">
+          <HoldingWatch names={symbolNames} />
           <div className="flex items-center justify-between">
-            <div className="text-xs text-secondary">{lots.length} 个批次</div>
+            <div className="text-xs text-secondary">原始批次 · {lots.length} 笔，单独用于止盈止损和到期提醒</div>
             <button
               onClick={() => setEditing(emptyDraft())}
               className="inline-flex h-9 items-center gap-1.5 rounded-btn border border-accent/30 bg-accent/10 px-3 text-xs font-medium text-accent transition-colors hover:bg-accent/15 cursor-pointer"
@@ -151,7 +154,7 @@ export function Lots() {
                   <thead>
                     <tr className="border-b border-border/60 bg-surface/60 text-[10px] uppercase tracking-wide text-muted">
                       <th className="px-4 py-2 font-medium">标的</th>
-                      <th className="px-2 py-2 font-medium text-right">数量(参考)</th>
+                    <th className="px-2 py-2 font-medium text-right">登记股数</th>
                       <th className="px-2 py-2 font-medium text-right">成本价</th>
                       <th className="px-2 py-2 font-medium text-right">现价</th>
                       <th className="px-2 py-2 font-medium text-right">盈亏%</th>
@@ -283,6 +286,7 @@ function LotDialog({ lot, onClose }: { lot: Lot; onClose: () => void }) {
     mutationFn: (vals: Partial<Lot>) => api.lotSave({ ...draft, ...vals, symbol: draft.symbol.trim() }),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: QK.lots })
+      qc.invalidateQueries({ queryKey: QK.holdingWatch })
       qc.invalidateQueries({ queryKey: QK.monitorRules })
       onClose()
     },

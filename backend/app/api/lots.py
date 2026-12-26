@@ -11,10 +11,14 @@ import time
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
+from app.forecasting.calendar import CalendarUnavailableError
+from app.market_time import cn_now
+from app.services.holding_watch import HoldingWatch, WatchConflictError
 from app.strategy import lots as lots_domain
 from app.strategy import monitor_rules
+from app.strategy.holding_watch import Plan
 
 router = APIRouter(prefix="/api/lots", tags=["lots"])
 
@@ -99,6 +103,45 @@ def sync_lot(request: Request, lot: dict) -> None:
 @router.get("")
 def list_lots(request: Request):
     return {"lots": lots_domain.load_all(_data_dir(request))}
+
+
+class WatchUpdate(BaseModel):
+    revision: str = Field(max_length=64)
+    plan: Plan
+
+
+def _watch(request: Request) -> HoldingWatch:
+    service = getattr(request.app.state, "quote_service", None)
+    watch = getattr(service, "holding_watch", None)
+    if watch is None:
+        raise HTTPException(status_code=503, detail="持仓分析服务尚未就绪")
+    return watch
+
+
+@router.get("/watch")
+def watch_status(request: Request):
+    return {**_watch(request).status(),
+            "realtime": request.app.state.quote_service.status()["enabled"]}
+
+
+@router.put("/watch")
+def save_watch(update: WatchUpdate, request: Request):
+    try:
+        with _write_lock:
+            _watch(request).save(update.plan, update.revision)
+    except WatchConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return watch_status(request)
+
+
+@router.post("/watch/preview")
+def preview_watch(plan: Plan, request: Request):
+    try:
+        return _watch(request).preview(plan, cn_now())
+    except (ValueError, CalendarUnavailableError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.post("")
