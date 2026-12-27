@@ -19,7 +19,7 @@ from app import secrets_store
 from app.market_time import cn_now
 from app.services import alert_store, daily_health, preferences, webhook_adapter
 from app.services.fs_utils import atomic_write_text
-from app.services.holding_market import annual_evidence, live_quotes, load_window
+from app.services.holding_market import annual_evidence, closing_market, live_quotes, load_window
 from app.strategy import lots
 from app.strategy.holding_watch import Leg, Plan, assess
 
@@ -190,13 +190,14 @@ class HoldingWatch:
         self._validate(plan, now.date())
         window = load_window(self.repo, self.capabilities(), plan, now, completed=True)
         _check_basis(plan, bases(self.root), window.day)
+        market_ok, market = closing_market(self.repo, plan, window.previous, window.day)
         result = assess(
             plan,
             window.closes,
             window.history,
             day=window.day,
             final=True,
-            market_ok=None,
+            market_ok=market_ok,
             state={},
         )
         result.pop("events")
@@ -213,7 +214,7 @@ class HoldingWatch:
         return {
             **result,
             "source": window.source,
-            "market": "历史收盘预览，不推送，缺少市场快照时不建议补仓",
+            "market": f"历史收盘预览，不推送。{market}",
         }
 
     def offer(self, daily=None, extra=None, etf=None, *, final=False, settled=False) -> None:
@@ -289,7 +290,9 @@ class HoldingWatch:
         if window.day != now.date() or checked.date() != now.date():
             return
         if settled:
-            quotes, market_ok, market = window.closes, None, "盘后日线复核"
+            quotes = window.closes
+            market_ok, market = closing_market(self.repo, plan, window.previous, window.day)
+            market = f"盘后日线复核，{market}"
         else:
             if not final and (checked - now).total_seconds() > 120:
                 return
@@ -322,6 +325,19 @@ class HoldingWatch:
                         key=tag,
                         severity="warn",
                         message=f"{prefix}，{'、'.join(missing)} 暂无可靠判断",
+                    )
+                )
+        elif final and not settled and market_ok is None and any(x["sold"] for x in result["rows"]):
+            # Do not seal the day before a closing signal can be checked against the
+            # full-market daily publication. Keep warnings and reductions immediate.
+            if "await_market" not in state["sent"]:
+                state["sent"].append("await_market")
+                events.append(
+                    dict(
+                        symbol="",
+                        key="await_market",
+                        severity="info",
+                        message="个股已收盘，市场样本不足，接回条件等盘后日线复核",
                     )
                 )
         elif final:

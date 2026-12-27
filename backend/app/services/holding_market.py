@@ -25,6 +25,7 @@ class Window:
     history: dict[str, list[Bar]]
     closes: dict[str, Quote]
     source: str
+    previous: date | None = None
 
 
 def _valid(*numbers) -> bool:
@@ -106,7 +107,7 @@ def live_quotes(
     for row in daily.filter(pl.col("symbol").is_in(symbols)).iter_rows(named=True):
         if q := _fresh(row, now, final):
             prices[row["symbol"]] = q
-    checks, labels = [], []
+    sample, observed = pl.DataFrame(), {}
     if daily.height >= 1000 and "prev_close" in daily.columns:
         earliest = (
             datetime.combine(now.date(), time(15), CN_TZ)
@@ -124,17 +125,27 @@ def live_quotes(
             pl.col("close").is_finite() & (pl.col("close") > 0),
             pl.col("symbol").str.ends_with(".SH") | pl.col("symbol").str.ends_with(".SZ"),
         )
-        if sample.height >= 1000:
-            down = int((sample["close"] < sample["prev_close"]).sum())
-            labels.append(f"沪深样本 {sample.height} 只，{down} 只下跌")
-            checks.append(down / sample.height < 0.7)
+    if plan.sector_etfs and "symbol" in etf.columns:
+        for row in etf.filter(pl.col("symbol").is_in(plan.sector_etfs)).iter_rows(named=True):
+            q = _fresh(row, now, final)
+            if q and q.prev_close:
+                observed[row["symbol"]] = q.price / q.prev_close - 1
+    ok, label = _market_check(plan, sample, observed)
+    return prices, ok, label
+
+
+def _market_check(
+    plan: Plan, sample: pl.DataFrame, observed: dict[str, float]
+) -> tuple[bool | None, str]:
+    checks, labels = [], []
+    if sample.height >= 1000 and sample["symbol"].n_unique() == sample.height:
+        down = int((sample["close"] < sample["prev_close"]).sum())
+        labels.append(f"沪深样本 {sample.height} 只，{down} 只下跌")
+        checks.append(down / sample.height < 0.7)
+    else:
+        labels.append("市场样本不足")
+        checks.append(None)
     if plan.sector_etfs:
-        observed = {}
-        if "symbol" in etf.columns:
-            for row in etf.filter(pl.col("symbol").is_in(plan.sector_etfs)).iter_rows(named=True):
-                q = _fresh(row, now, final)
-                if q and q.prev_close:
-                    observed[row["symbol"]] = q.price / q.prev_close - 1
         if len(observed) != len(plan.sector_etfs):
             labels.append("板块 ETF 行情不全")
             checks.append(None)
@@ -142,14 +153,63 @@ def live_quotes(
             move = sum(observed.values()) / len(observed)
             labels.append(f"板块 ETF 平均 {move:+.2%}")
             checks.append(move > -0.01)
-    ok = False if False in checks else True if checks and all(checks) else None
-    return prices, ok, "，".join(labels) or "市场样本不足"
+    ok = False if False in checks else True if all(checks) else None
+    return ok, "，".join(labels)
+
+
+def closing_market(repo, plan: Plan, previous: date | None, day: date) -> tuple[bool | None, str]:
+    """Two settled sessions only. Never substitute a live or pre-auction breadth reading."""
+    if previous is None or previous >= day:
+        return None, "缺少前一交易日"
+    try:
+        daily_health.assert_usable(repo.store.data_dir, end=day)
+        raw = repo.get_backtest_raw_daily([], previous, day, include_trade_activity=True)
+        if raw.is_empty():
+            return None, "市场收盘样本不足"
+        stamp = pl.col("raw_quote_ts")
+        close_ms = (
+            pl.col("date").dt.combine(time(15)).dt.replace_time_zone("Asia/Shanghai").dt.epoch("ms")
+        )
+        good = raw.filter(
+            pl.col("symbol").str.ends_with(".SH") | pl.col("symbol").str.ends_with(".SZ"),
+            pl.col("raw_close").is_finite() & (pl.col("raw_close") > 0),
+            pl.col("raw_volume").is_finite() & (pl.col("raw_volume") > 0),
+            stamp.is_null() | stamp.is_between(close_ms, close_ms + 9 * 3600_000, closed="left"),
+        )
+        prior = good.filter(pl.col("date") == previous).select("symbol", prev_close="raw_close")
+        current = good.filter(pl.col("date") == day).select("symbol", close="raw_close")
+        sample = current.join(prior, on="symbol", validate="1:1")
+        actions = repo.get_backtest_corporate_actions(sample["symbol"].to_list(), day, day)
+        if actions is not None and not actions.is_empty():
+            sample = sample.filter(~pl.col("symbol").is_in(actions["symbol"].to_list()))
+        observed = {}
+        for symbol in plan.sector_etfs:
+            bars = repo.get_etf_daily(
+                symbol, previous, day, ["date", "close", "volume", "quote_ts"]
+            )
+            if not {"date", "close", "volume", "quote_ts"} <= set(bars.columns):
+                continue
+            rows = bars.sort("date").to_dicts()
+            if [r["date"] for r in rows] != [previous, day]:
+                continue
+            if all(_valid(r["close"], r["volume"]) and _settled(r) for r in rows):
+                observed[symbol] = rows[1]["close"] / rows[0]["close"] - 1
+        return _market_check(plan, sample, observed)
+    except Exception as exc:  # noqa: BLE001 — missing market context blocks buying, never risk warnings
+        logger.info("盘后市场样本无法核实 (%s)", type(exc).__name__)
+        return None, "市场收盘数据待核实"
+
+
+def _settled(row: dict) -> bool:
+    if row.get("quote_ts") is None:
+        return True
+    at = _time(row["quote_ts"])
+    return bool(at and at.date() == row["date"] and at.time() >= time(15))
 
 
 def _final_bar(row: dict) -> Quote | None:
     day = row["date"]
-    at = _time(row.get("quote_ts"))
-    if row.get("quote_ts") is not None and (not at or at.date() != day or at.time() < time(15)):
+    if not _settled(row):
         return None
     return _quote(row, datetime.combine(day, time(15), CN_TZ))
 
@@ -219,7 +279,7 @@ def load_window(repo, caps, plan: Plan, now: datetime, *, completed: bool) -> Wi
             histories[symbol] = bars[::-1]
         if completed and (q := by_key.get((symbol, day))):
             closes[symbol] = q
-    return Window(day, histories, closes, source)
+    return Window(day, histories, closes, source, dates[-2])
 
 
 def annual_evidence(repo, symbols: list[str], before: date, now: datetime) -> dict:

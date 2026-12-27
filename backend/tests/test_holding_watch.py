@@ -652,3 +652,129 @@ def test_unknown_channel_and_suspended_quotes_do_not_create_a_trade(workspace, m
     report = workspace.watch.status()["report"]
     assert report["rows"][0]["action"] == "unavailable" and report["value"] is None
     assert not workspace.calls
+
+
+def _market_bars(*, weak=False, count=1000, auction=False):
+    previous = DAY - timedelta(days=3)
+    stale = int(datetime(2026, 8, 3, 14, 59, 57, tzinfo=CN_TZ).timestamp() * 1000)
+    return pl.DataFrame(
+        [
+            dict(
+                symbol=f"{600000 + i}.SH",
+                date=d,
+                raw_low=9.0,
+                raw_high=11.0,
+                raw_close=10.0 if d == previous else 9.7 if weak else 10.1,
+                raw_quote_ts=stale if d == DAY and auction and i == 0 else None,
+                raw_volume=500.0,
+            )
+            for d in (previous, DAY)
+            for i in range(count)
+        ],
+        schema_overrides={"raw_quote_ts": pl.Int64},
+    )
+
+
+def test_daily_confirmation_can_restore_after_missing_closing_breadth(workspace, monkeypatch):
+    from app.services.holding_market import Window
+
+    t = workspace.now.replace(hour=15)
+    monkeypatch.setattr(workspace.service, "cn_now", lambda: t)
+    previous = DAY - timedelta(days=3)
+    window = Window(DAY, {A: history()}, {A: quote(10.3, at=t)}, "核验日线", previous)
+    monkeypatch.setattr(workspace.service, "load_window", lambda *a, **kw: window)
+    workspace.repo.get_backtest_raw_daily = lambda *a, **kw: _market_bars()
+    workspace.repo.get_backtest_corporate_actions = lambda *a: None
+    w = workspace.watch
+    p = plan(leg(fills=[trade()]), baseline_value=7000, wecom=True)
+    w.save(p, "")
+    # A valid stock close, but the rest of the market has not finalized yet.
+    w.offer(pl.DataFrame([snapshot(t, price=10.3)]), None, pl.DataFrame(), final=True)
+    assert not any(x["type"] == "restore" for x in workspace.pushed)
+    assert w.status()["report"]["market_ok"] is None
+    t = t.replace(minute=40)
+    restarted = workspace.build()
+    restarted.offer(settled=True)
+    assert restarted.status()["report"]["market_ok"] is True
+    assert [x["type"] for x in workspace.pushed].count("restore") == 1
+    assert "10 日线" in workspace.calls[-1][1]
+    restarted.offer(settled=True)
+    assert [x["type"] for x in workspace.pushed].count("restore") == 1
+    before = len(workspace.calls)
+    assert restarted.preview(p, t)["rows"][0]["action"] == "restore"
+    assert len(workspace.calls) == before
+
+
+@pytest.mark.parametrize(
+    "weak,auction,expected", [(True, False, False), (False, True, None), (False, False, True)]
+)
+def test_daily_breadth_needs_two_verified_closes(workspace, weak, auction, expected):
+    from app.services.holding_market import closing_market
+
+    bars = _market_bars(weak=weak, auction=auction)
+
+    def read(symbols, start, end, **kwargs):
+        assert start == DAY - timedelta(days=3) and end == DAY
+        assert not symbols and kwargs["include_trade_activity"]
+        return bars
+
+    workspace.repo.get_backtest_raw_daily = read
+    workspace.repo.get_backtest_corporate_actions = lambda *args: None
+    result, _ = closing_market(workspace.repo, plan(), DAY - timedelta(days=3), DAY)
+    assert result is expected
+
+
+def test_daily_breadth_rejects_unknown_sector_and_noncomparable_stocks(workspace):
+    from app.services.holding_market import closing_market
+
+    previous = DAY - timedelta(days=3)
+    workspace.repo.get_backtest_raw_daily = lambda *a, **kw: _market_bars()
+    workspace.repo.get_backtest_corporate_actions = lambda *a: pl.DataFrame({"symbol": [A]})
+    assert closing_market(workspace.repo, plan(), previous, DAY)[0] is None
+    workspace.repo.get_backtest_corporate_actions = lambda *a: None
+    workspace.repo.get_etf_daily = lambda *a, **kw: pl.DataFrame()
+    assert closing_market(workspace.repo, plan(sector_etfs=["510300.SH"]), previous, DAY)[0] is None
+    assert closing_market(workspace.repo, plan(), None, DAY)[0] is None
+
+
+def test_sector_cannot_replace_the_market_or_use_an_auction_quote(workspace):
+    from app.services.holding_market import closing_market
+
+    previous = DAY - timedelta(days=3)
+    p = plan(sector_etfs=["510300.SH"])
+    repo = workspace.repo
+    repo.get_backtest_corporate_actions = lambda *args: None
+
+    def etf(close, stamp=None):
+        return pl.DataFrame(
+            {
+                "date": [previous, DAY],
+                "close": [10.0, close],
+                "volume": [500.0, 500.0],
+                "quote_ts": [None, stamp],
+            }
+        )
+
+    repo.get_backtest_raw_daily = lambda *a, **kw: _market_bars(count=600)
+    repo.get_etf_daily = lambda *a, **kw: etf(10.20)
+    assert closing_market(repo, p, previous, DAY)[0] is None
+    repo.get_backtest_raw_daily = lambda *a, **kw: _market_bars()
+    assert closing_market(repo, p, previous, DAY)[0] is True
+    repo.get_etf_daily = lambda *a, **kw: etf(9.8)
+    assert closing_market(repo, p, previous, DAY)[0] is False
+    auction = int(datetime(2026, 8, 3, 14, 59, 57, tzinfo=CN_TZ).timestamp() * 1000)
+    repo.get_etf_daily = lambda *a, **kw: etf(10.20, auction)
+    assert closing_market(repo, p, previous, DAY)[0] is None
+
+
+def test_missing_market_does_not_delay_a_confirmed_reduction(workspace, monkeypatch):
+    at = workspace.now.replace(hour=15)
+    monkeypatch.setattr(workspace.service, "cn_now", lambda: at)
+    w = workspace.watch
+    w.save(plan(leg(fills=[trade()]), baseline_value=7000, wecom=True), "")
+    w.offer(pl.DataFrame([snapshot(at, price=9.55)]), None, pl.DataFrame(), final=True)
+    assert [x["type"] for x in workspace.pushed].count("reduce") == 1
+    at = at.replace(minute=45)
+    w.offer(settled=True)
+    assert [x["type"] for x in workspace.pushed].count("reduce") == 1
+    assert not any(x["type"] == "restore" for x in workspace.pushed)
