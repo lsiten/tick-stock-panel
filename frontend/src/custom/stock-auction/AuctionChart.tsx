@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import { getInstanceByDom, type EChartsOption, type SeriesOption } from 'echarts'
+import { getInstanceByDom, type EChartsOption, type SeriesOption } from '@/lib/echarts'
 import { auctionVolumeTone } from '@/lib/intraday-chart'
 import { CHART_COLORS } from '@/lib/lightweight-model'
 import { useChartTheme } from '@/lib/theme'

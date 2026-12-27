@@ -10,7 +10,7 @@ import StockAuctionTab from './StockAuctionTab'
 const chart = vi.hoisted(() => ({
   setOption: vi.fn(), resize: vi.fn(), dispose: vi.fn(), isDisposed: () => false, on: vi.fn(), off: vi.fn(),
 }))
-vi.mock('echarts', () => ({ init: () => chart, getInstanceByDom: () => chart }))
+vi.mock('@/lib/echarts', () => ({ init: () => chart, getInstanceByDom: () => chart }))
 vi.mock('@/lib/theme', () => ({ useChartTheme: () => ({}) }))
 
 const symbol = '600000.SH'
