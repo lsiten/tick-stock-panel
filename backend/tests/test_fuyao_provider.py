@@ -1627,3 +1627,90 @@ def test_test_dataset_adj_factor_preview(monkeypatch):
     assert out["rows"] == 1
     assert out["preview"][0]["trade_date"] == "2026-06-12"
     assert out["preview"][0]["ex_factor"] == pytest.approx(32.8 / 32.12)
+
+
+def test_daily_rate_limit_retries_same_batch_without_fanout(monkeypatch):
+    waits, calls = [], []
+    fake = _FakeHistClient()
+    provider = _hist_provider(monkeypatch, fake)
+    day = date(2026, 8, 28)
+
+    def limited(symbols, start, end):
+        calls.append(list(symbols))
+        if len(calls) == 1:
+            raise fc.FuyaoError("slow down", status=429, retry_after=4)
+        return {s: [_bar(day, 10.)] for s in symbols}
+
+    monkeypatch.setattr(fake, "historical_kline_batch", limited)
+    monkeypatch.setattr(fp.time, "sleep", waits.append)
+    group = ["600001.SH", "000001.SZ"]
+    data = provider._historical_batch_rows(group, day, day)
+    assert calls == [group, group] and not fake.calls
+    assert [x for x in waits if x] == [4]
+    assert {r["symbol"] for r in data} == set(group)
+
+
+@pytest.mark.parametrize("delay,attempts", [(None, 3), (120, 1)])
+def test_daily_rate_limit_never_falls_back_to_more_requests(monkeypatch, delay, attempts):
+    waits, calls = [], []
+    fake = _FakeHistClient()
+    provider = _hist_provider(monkeypatch, fake)
+
+    def limited(*_args):
+        calls.append(1)
+        raise fc.FuyaoError("server busy", status=429, retry_after=delay)
+
+    monkeypatch.setattr(fake, "historical_kline_batch", limited)
+    monkeypatch.setattr(fp.time, "sleep", waits.append)
+    day = date(2026, 8, 28)
+    with pytest.raises(ProviderRequestError, match="限流"):
+        provider._historical_batch_rows(["600001.SH"], day, day)
+    assert len(calls) == attempts and not fake.calls
+    assert len([s for s in waits if s]) == attempts - 1
+
+
+def test_daily_single_retry_only_rechecks_missing_group(monkeypatch):
+    fake = _FakeHistClient()
+    provider = _hist_provider(monkeypatch, fake)
+    day = date(2026, 8, 28)
+    requests, waits = [], []
+
+    def single(symbol, start, end, *, adjust):
+        requests.append((symbol, adjust))
+        if len(requests) == 1:
+            raise fc.FuyaoError("busy", code=4001)
+        return [_bar(day, 10.)]
+
+    monkeypatch.setattr(fake, "historical_kline_batch", lambda *a: {"600001.SH": [_bar(day, 9.)]})
+    monkeypatch.setattr(fake, "historical_kline", single)
+    monkeypatch.setattr(fp.time, "sleep", waits.append)
+    bars = provider._historical_batch_rows(["600001.SH", "000001.SZ"], day, day)
+    assert requests == [("000001.SZ", "none")] * 2
+    assert len(bars) == 2 and [s for s in waits if s]
+
+
+def test_daily_recheck_honors_retry_after_across_calls(monkeypatch):
+    fake = _FakeHistClient()
+    provider = _hist_provider(monkeypatch, fake)
+    day = date(2026, 8, 28)
+    calls = []
+    clock = 200.0
+
+    def limited(symbols, *_args):
+        calls.append(list(symbols))
+        if len(calls) == 1:
+            raise fc.FuyaoError("busy", status=429, retry_after=120)
+        return {s: [_bar(day, 10.)] for s in symbols}
+
+    monkeypatch.setattr(fake, "historical_kline_batch", limited)
+    monkeypatch.setattr(fp.time, "monotonic", lambda: clock)
+    group = ["600001.SH", "000001.SZ"]
+    with pytest.raises(ProviderRequestError, match=r"补查失败.*限流"):
+        provider._historical_batch_rows(group, day, day)
+    clock += 119
+    with pytest.raises(ProviderRequestError, match="限流"):
+        provider._historical_batch_rows(group[:1], day, day)
+    assert calls == [group]
+    clock += 1
+    assert len(provider._historical_batch_rows(group[:1], day, day)) == 1
+    assert calls == [group, group[:1]] and not fake.calls

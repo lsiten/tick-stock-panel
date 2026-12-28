@@ -6,7 +6,7 @@
 实现数据集:
   - realtime     A 股全市场快照 (分页)
   - daily        A 股原始日K; 少量标的优先批量,全市场走 10d/10 年 dump,
-                 dump 缺口由批量接口补齐,漏标的或请求失败回退单标的接口
+                 dump 缺口由批量接口补齐,缺组或普通失败回退单标的接口,限流时原请求退避
   - adj_factor   A 股除权因子; adjustment-factors 事件 dump + 自家原始日K前收盘,
                  按交易所公式推导单事件比值, 涨跌停自检
   - financial    财务五表(股本除外): 三表多期序列 + 指标单期, 字段映射为 TickFlow
@@ -320,6 +320,7 @@ class FuyaoProvider:
     def __init__(self) -> None:
         self.config = _FuyaoConfig()
         self._client: FuyaoClient | None = None
+        self._daily_resume_at = 0.0
         self._dump_memo: dict[str, pl.DataFrame] = {}
         self._dump_path_memo: dict[str, Path] = {}
 
@@ -710,6 +711,23 @@ class FuyaoProvider:
         cols = [c for c in DAILY_COLS if c in out.columns]
         return out.select(cols).sort(["symbol", "date"]) if not out.is_empty() else out.select(cols)
 
+    def _daily_request(self, fetch: Callable, *args, **kwargs):
+        """限流只重试原读请求,禁止整批转逐只。后续持仓核验也遵守 Retry-After。"""
+        message = "扶摇日K补查失败，接口限流，请稍后再核验"
+        if time.monotonic() < self._daily_resume_at:
+            raise ProviderRequestError(message)
+        for attempt in range(3):
+            try:
+                return fetch(*args, **kwargs)
+            except FuyaoError as exc:
+                if exc.status != 429 and str(exc.code) != "4001":
+                    raise
+                delay = max(exc.retry_after or 0, 2 ** attempt)
+                if attempt == 2 or delay > 10:
+                    self._daily_resume_at = max(self._daily_resume_at, time.monotonic() + delay)
+                    raise ProviderRequestError(message) from exc
+                time.sleep(delay)
+
     def _historical_batch_rows(self, symbols: list[str], start_d: date, end_d: date) -> list[dict]:
         """每组至多10只、每片至多10年;只为缺组回退,合法空组不重复拉取。"""
         client = self._get_client()
@@ -723,7 +741,7 @@ class FuyaoProvider:
                 if not batch:
                     continue
                 try:
-                    grouped = client.historical_kline_batch(batch, start, chunk_end)
+                    grouped = self._daily_request(client.historical_kline_batch, batch, start, chunk_end)
                 except FuyaoError as err:
                     logger.warning("扶摇批量日K不可用,回退单标的接口 (%d 只): %s", len(batch), err)
                     grouped = {}
@@ -733,7 +751,7 @@ class FuyaoProvider:
                         bars = grouped[symbol]
                     else:
                         try:
-                            bars = client.historical_kline(symbol, start, chunk_end, adjust="none")
+                            bars = self._daily_request(client.historical_kline, symbol, start, chunk_end, adjust="none")
                         except FuyaoError as err:
                             if isinstance(err, FuyaoUnknownSymbolError) and err.symbol == symbol:
                                 unknown_symbols.add(symbol)
