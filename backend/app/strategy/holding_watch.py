@@ -179,8 +179,7 @@ def _decision(
     *,
     final: bool,
     fee: float,
-    market_ok: bool | None,
-    buy_allowed: bool,
+    buy_block: str | None,
     cash: float,
 ) -> dict:
     tech = levels(history)
@@ -272,30 +271,31 @@ def _decision(
             and spread > 0
         )
         if trend or reversal:
-            if not buy_allowed:
-                return result("hold", "组合行情不完整或风险预算已用过半，暂缓补仓")
-            if market_ok is not True:
+            if buy_block:
+                return result("hold", f"{buy_block}，暂缓补仓")
+            if final and not trend:
                 return result(
                     "hold",
-                    "市场或板块偏弱，暂缓补仓"
-                    if market_ok is False
-                    else "市场环境数据不足，暂缓补仓",
+                    "当日回踩反弹已结束，暂不接回。下一交易日重新确认回踩、分时均价和扣费价差",
                 )
             qty = min(leg.step, held.sold, int(cash / (price * (1 + fee)))) // 100 * 100
             if not qty:
                 return result("hold", "剩余预算或可接回数量不足一手")
-            if reversal:
-                why = f"回踩后反弹并收复分时均价，按现价估算净价差 {qty * spread:.2f} 元"
-            else:
-                why = (
-                    "趋势修复，连续两日收在各自 20 日线上方"
-                    if leg.style == "swing"
-                    else "趋势修复，收盘重新站上 10 日线"
+            if not trend:
+                return result(
+                    "restore",
+                    f"回踩后反弹并收复分时均价 {q.vwap:.2f} 元，按现价估算净价差 {qty * spread:.2f} 元。"
+                    f"若本次尚未成交，可考虑分批接回最多 {qty} 股。跌回均价下方或失去正价差时暂停",
+                    qty,
                 )
-                if spread <= 0:
-                    why += "，按现价接回无正价差"
-            when = "下一交易日" if final else "分批"
-            return result("restore", f"{why}，{when}可考虑接回 {qty} 股", qty)
+            why = (
+                "趋势修复，连续两日收在各自 20 日线上方"
+                if leg.style == "swing"
+                else "趋势修复，收盘重新站上 10 日线"
+            )
+            if spread <= 0:
+                why += "，按现价接回无正价差"
+            return result("restore", f"{why}，下一交易日可考虑接回 {qty} 股", qty)
         if after_sale and leg.style == "swing" and watch and price <= watch:
             return result(
                 "watch", f"进入回踩观察区 {watch:.2f} 元附近，等止跌并收复分时均价，暂不接回"
@@ -303,6 +303,60 @@ def _decision(
     if price - support <= atr / 4:
         return result("near", f"接近前十日低点 {support:.2f} 元，尚未跌破，先观察")
     return result("hold", f"留意前十日低点 {support:.2f} 元，暂未触发减补仓")
+
+
+def _track_reentry(row: dict, q: Quote, signal: dict, buy_block: str | None) -> str | None:
+    """Debounce a change in the live setup. An explicit risk guard takes priority."""
+    eligible = row["action"] == "restore"
+    lost_spread = row["net_spread"] <= 0 or q.price > row["sale_limit"]
+    touched = q.vwap is not None and q.price <= q.vwap and not lost_spread
+    if signal.get("active") is False:
+        # The day's old low alone cannot establish another entry after a price spike.
+        if lost_spread:
+            signal.pop("retested", None)
+        elif touched:
+            signal["retested"] = True
+        if eligible and not signal.get("retested"):
+            row.update(action="hold", reason="上次接回条件已失效，等待重新回踩分时均价", suggested=0)
+            return None
+    if signal.get("active") == eligible:
+        signal.pop("since", None)
+        signal.pop("last", None)
+        return None
+    risk = row["action"] in ("warning", "reduce")
+    if signal and not (risk or buy_block or lost_spread or q.vwap is None):
+        # Never count the same quote twice, bridge lunch or infer a continuous move
+        # across a gap longer than the live quote freshness window.
+        now = q.at.timestamp()
+        if "last" not in signal or not 0 <= now - signal["last"] <= 120:
+            signal["since"] = now
+        signal["last"] = now
+        if now - signal["since"] < (120 if eligible else 60):
+            row.update(
+                action="hold",
+                reason="接回条件正在重新确认，暂不接回",
+                suggested=0,
+            )
+            return None
+    signal.clear()
+    signal["active"] = eligible
+    if eligible:
+        return "restore"
+    signal["retested"] = touched
+    if risk:
+        return None  # The more urgent break or reduction already tells the user to stop.
+    if lost_spread:
+        reason = "扣费后已无正价差"
+    elif buy_block:
+        reason = buy_block
+    elif q.vwap is None:
+        reason = "分时均价暂时无法核验"
+    elif q.price < q.vwap:
+        reason = f"反弹条件未恢复，现价低于分时均价 {q.vwap:.2f} 元"
+    else:
+        reason = "回踩反弹条件不再满足"
+    row.update(action="warning", reason=f"{reason}，暂停此前的接回计划，已成交请勿重复加仓")
+    return "restore_paused"
 
 
 def assess(
@@ -340,16 +394,28 @@ def assess(
         else None
     )
     if state.get("day") != day.isoformat():
-        state.update(day=day.isoformat(), trace={}, sent=[])
+        state.update(day=day.isoformat(), trace={}, sent=[], reentries={})
     events, rows = [], []
     available = cash
     pending = state.setdefault("pending", {})
+    reentries = state.setdefault("reentries", {})
+    buy_block = None
+    if not ready:
+        buy_block = "组合行情或历史数据不完整"
+    elif stage:
+        buy_block = "组合风险预算已用到一半或以上"
+    elif market_ok is not True:
+        buy_block = "市场或板块偏弱" if market_ok is False else "市场环境数据不足"
 
-    def emit(symbol: str, key: str, text: str, severity: str = "info") -> None:
+    def emit(
+        symbol: str, key: str, text: str, severity: str = "info", *, once_daily: bool = True
+    ) -> None:
         token = f"{symbol}:{key}"
-        if token not in state["sent"]:
-            events.append(dict(symbol=symbol, key=key, message=text, severity=severity))
+        if once_daily:
+            if token in state["sent"]:
+                return
             state["sent"].append(token)
+        events.append(dict(symbol=symbol, key=key, message=text, severity=severity))
 
     if stage is not None:
         if stage and stage > state.get("risk", 0):
@@ -386,6 +452,9 @@ def assess(
         rows.append(row)
         if not q or len(bars) < 20:
             state["trace"].pop(symbol, None)
+            if symbol in reentries:
+                reentries[symbol].pop("since", None)
+                reentries[symbol].pop("last", None)
             continue
         row.update(
             _decision(
@@ -396,8 +465,7 @@ def assess(
                 state["trace"].setdefault(symbol, {}),
                 final=final,
                 fee=fee,
-                market_ok=market_ok,
-                buy_allowed=ready and not stage,
+                buy_block=buy_block,
                 cash=available,
             )
         )
@@ -409,9 +477,22 @@ def assess(
                 next_ma20=tomorrow.ma20_cross,
                 next_watch=round(inv.avg_sale - tomorrow.atr / 2, 2) if inv.avg_sale else None,
             )
+        transition = None
+        if final:
+            active = reentries.pop(symbol, {}).get("active")
+            if active and row["action"] in ("hold", "near", "watch"):
+                emit(symbol, "restore_expired", "盘中接回机会已结束，下一交易日重新确认")
+        elif row["action"] == "restore" or symbol in reentries:
+            transition = _track_reentry(row, q, reentries.setdefault(symbol, {}), buy_block)
         kind = row["action"]
         if kind == "restore":
             available -= row["suggested"] * q.price * (1 + fee)
+        if transition or (kind == "restore" and not final):
+            # Unlike closing signals these can expire and re-form on the same day.
+            if transition:
+                severity = "info" if transition == "restore" else "warn"
+                emit(symbol, transition, row["reason"], severity, once_daily=False)
+            continue
         if kind in ("reduce", "restore"):
             if pending.get(symbol) == kind:
                 continue

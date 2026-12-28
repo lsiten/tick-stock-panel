@@ -144,6 +144,91 @@ def test_swing_reentry_requires_reversal_spread_market_and_available_budget():
     assert check(p, {A: q})["rows"][0]["suggested"] == 0
 
 
+def test_intraday_reversal_expires_at_close_but_a_separate_ma_signal_still_counts():
+    p = plan(leg(style="swing", fills=[trade()]), baseline_value=7000)
+    quotes = {A: quote(10.27, low=10.05, vwap=10.20)}
+    state = {}
+    assert check(p, quotes, state)["rows"][0]["action"] == "restore"
+    close = check(p, quotes, state, final=True)
+    assert close["rows"][0]["suggested"] == 0
+    assert "下一交易日重新确认" in close["rows"][0]["reason"]
+    assert [e["key"] for e in close["events"]] == ["restore_expired"]
+    assert not check(p, quotes, state, final=True)["events"]
+    trend = check(p, quotes, final=True, hist={A: history(10.2)})["rows"][0]
+    assert trend["action"] == "restore" and "连续两日" in trend["reason"]
+
+
+def test_live_reentry_pauses_and_rearms_only_after_distinct_confirming_quotes():
+    p, state = plan(leg(style="swing", fills=[trade()]), baseline_value=7000), {}
+
+    def tick(minute, price=10.27):
+        return check(p, {A: quote(price, minute, low=10.05, vwap=10.20)}, state)
+
+    assert [x["key"] for x in tick(0)["events"]] == ["restore"]
+    assert not tick(1, 10.18)["events"]
+    assert not tick(1, 10.18)["events"]
+    assert not tick(2)["events"]
+    assert not tick(3, 10.18)["events"]
+    stopped = tick(4, 10.17)
+    assert [x["key"] for x in stopped["events"]] == ["restore_paused"]
+    assert "分时均价" in stopped["events"][0]["message"]
+    assert stopped["rows"][0]["suggested"] == 0
+    assert not tick(5, 10.17)["events"]
+    assert tick(6)["rows"][0]["suggested"] == 0
+    assert not tick(7)["events"]
+    assert [x["key"] for x in tick(8)["events"]] == ["restore"]
+    assert tick(9)["rows"][0]["shares"] == 700
+
+
+def test_price_bobbing_across_the_fee_limit_is_not_a_fresh_retest():
+    p, state = plan(leg(style="swing", fills=[trade()]), baseline_value=7000), {}
+
+    def tick(minute, price):
+        return check(p, {A: quote(price, minute, low=10.05, vwap=10.20)}, state)
+
+    assert tick(0, 10.27)["events"][0]["key"] == "restore"
+    assert tick(1, 10.49)["events"][0]["key"] == "restore_paused"
+    for m in range(2, 6):
+        out = tick(m, 10.40)
+        assert not out["events"] and out["rows"][0]["suggested"] == 0
+    assert not tick(6, 10.18)["events"]
+    assert not tick(7, 10.27)["events"]
+    assert not tick(8, 10.49)["events"]
+    assert not tick(9, 10.27)["events"]
+    assert not tick(11, 10.27)["events"]
+
+
+def test_reentry_does_not_infer_continuity_over_missing_quotes_or_lunch():
+    p, state = plan(leg(style="swing", fills=[trade()]), baseline_value=7000), {}
+    good = quote(10.27, low=10.05, vwap=10.20)
+    bad = quote(10.18, 1, low=10.05, vwap=10.20)
+    check(p, {A: good}, state)
+    check(p, {A: bad}, state)
+    check(p, {}, state)
+    for hour, minute in [(10, 2), (11, 30), (13, 0)]:
+        q = quote(10.18, low=10.05, vwap=10.20, at=bad.at.replace(hour=hour, minute=minute))
+        assert not check(p, {A: q}, state)["events"]
+    after = quote(10.18, low=10.05, vwap=10.20, at=bad.at.replace(hour=13, minute=1))
+    assert [e["key"] for e in check(p, {A: after}, state)["events"]] == ["restore_paused"]
+
+
+def test_live_reentry_stops_immediately_on_lost_spread_market_or_support():
+    p = plan(leg(style="swing", fills=[trade()]), baseline_value=7000)
+    good = quote(10.27, low=10.05, vwap=10.20)
+    for market, q, event in [
+        (True, quote(10.49, 1, low=10.05), "restore_paused"),
+        (False, good, "restore_paused"),
+        (None, good, "restore_paused"),
+        (True, quote(9.52, 1), "warning"),
+    ]:
+        state = {}
+        check(p, {A: good}, state)
+        out = check(p, {A: q}, state, market=market)
+        assert [e["key"] for e in out["events"]] == [event]
+        assert out["rows"][0]["suggested"] == 0
+        assert not check(p, {A: q}, state, market=market)["events"]
+
+
 def test_trend_uses_two_different_ma20_closes_and_reserves_cash_across_symbols():
     p = plan(
         leg(style="swing", fills=[trade()]),
@@ -312,6 +397,29 @@ def test_notifications_are_opt_in_persistent_and_private(workspace, monkeypatch)
     restarted.offer(df, None, pl.DataFrame())
     assert restarted.status()["report"]["rows"][0]["shares"] == 900
     assert all("减 300" not in evt["message"] for evt in workspace.pushed)
+
+
+def test_reentry_notification_state_survives_restart_without_inventing_fills(workspace, monkeypatch):
+    w = workspace.watch
+    p = plan(leg(style="swing", fills=[trade()]), baseline_value=7000, wecom=True)
+    w.save(p, "")
+    t = workspace.now
+    monkeypatch.setattr(workspace.service, "cn_now", lambda: t)
+    good = quote(10.27, low=10.05, vwap=10.20)
+    monkeypatch.setattr(workspace.service, "live_quotes", lambda *a: ({A: good}, True, "测试市场"))
+    w.offer()
+    w.offer()
+    assert [a["type"] for a in workspace.pushed] == ["restore"]
+    for m in (1, 2, 3):
+        t = workspace.now.replace(minute=m)
+        good = quote(10.18, m, low=10.05, vwap=10.20)
+        w = workspace.build()
+        w.offer()
+    assert [a["type"] for a in workspace.pushed] == ["restore", "restore_paused"]
+    assert len(workspace.calls) == 2
+    assert "暂停" in workspace.calls[-1][1] and "10.20" in workspace.calls[-1][1]
+    assert w.status()["plan"] == p
+    assert w.status()["report"]["rows"][0]["shares"] == 700
 
 
 def test_stale_member_close_requires_daily_confirmation_and_no_duplicate(workspace, monkeypatch):
