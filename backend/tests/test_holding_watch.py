@@ -215,7 +215,7 @@ def test_live_time_freshness_auction_and_sector_gate():
         assert not live_quotes(
             p, pl.DataFrame([snapshot(clock)]), extra, pl.DataFrame(), clock, False
         )[0]
-    close = now.replace(hour=15, minute=0, second=2)
+    close = now.replace(hour=15, minute=30, second=2)
     df = pl.DataFrame([snapshot(close, stamp=close - timedelta(seconds=5)), snapshot(close, B)])
     etf = pl.DataFrame([{**snapshot(close, "510300.SH"), "prev_close": 10.0}])
     prices, ok, _ = live_quotes(p, df, extra, etf, close, True)
@@ -363,11 +363,14 @@ def test_invalidated_batches_prevent_sending_and_stale_writes(workspace, tmp_pat
     assert not w.status()["report"]
 
 
-def test_unconfirmed_daily_row_is_checked_only_for_missing_symbol(workspace, monkeypatch):
+@pytest.mark.parametrize("age", [0, 1, 6])
+def test_unconfirmed_daily_row_is_checked_only_for_missing_symbol(workspace, monkeypatch, age):
     from app.services import holding_market as market
 
     at = workspace.now.replace(hour=16)
     days = tuple(DAY - timedelta(days=i) for i in range(29, -1, -1))
+    stale_day = days[-age - 1]
+    stale = datetime.combine(stale_day, at.replace(hour=15, minute=0, second=1).timetz())
     monkeypatch.setattr(market, "training_sessions", lambda *a: days)
     raw = []
     for d in days:
@@ -382,8 +385,8 @@ def test_unconfirmed_daily_row_is_checked_only_for_missing_symbol(workspace, mon
                     raw_high=10.0,
                     raw_volume=r["volume"],
                     raw_amount=r["amount"],
-                    raw_quote_ts=int(at.replace(hour=14, minute=59, second=57).timestamp() * 1000)
-                    if d == DAY and s == A
+                    raw_quote_ts=int(stale.timestamp() * 1000)
+                    if d == stale_day and s == A
                     else None,
                 )
             )
@@ -393,15 +396,42 @@ def test_unconfirmed_daily_row_is_checked_only_for_missing_symbol(workspace, mon
     got = []
 
     def provider(symbols, caps, **kwargs):
-        got.append(symbols)
-        yield pl.DataFrame([{**snapshot(at, price=9.59), "quote_ts": None}])
+        got.append((symbols, kwargs["start_time"].date(), kwargs["end_time"].date()))
+        yield pl.DataFrame([{**snapshot(stale, price=9.59), "quote_ts": None}])
 
     monkeypatch.setattr(market.kline_sync, "iter_daily_frames", provider)
     monkeypatch.setattr(market.preferences, "get_daily_data_provider", lambda: "test")
     w = market.load_window(workspace.repo, object(), plan(leg(), leg(B)), at, completed=True)
-    assert got == [[A]]
-    assert w.closes[A].price == 9.59 and w.closes[B].price == 9.55
-    assert w.history[A][-1].day < DAY and w.history[A][-1].close == 9.55
+    assert got == [([A], stale_day, stale_day)]
+    assert w.closes[A].price == (9.59 if age == 0 else 9.55)
+    assert w.closes[B].price == 9.55 and len(w.history[A]) == len(days) - 1
+    assert w.history[A][-1].day < DAY
+    if age:
+        assert w.history[A][-age].day == stale_day and w.history[A][-age].close == 9.59
+
+
+def test_verification_bounds_requests_and_rejects_duplicate_or_partial_bars(monkeypatch):
+    from app.services import holding_market as market
+
+    previous = DAY - timedelta(days=3)
+    pending = {previous - timedelta(days=1): [A], previous: [B], DAY: [A, B]}
+    requests = []
+
+    def provider(symbols, caps, **kwargs):
+        session = kwargs["start_time"].date()
+        requests.append((session, symbols))
+        stamp = kwargs["start_time"].replace(hour=16)
+        if session == DAY:
+            yield pl.DataFrame([snapshot(stamp, A), snapshot(stamp, B)])
+            yield pl.DataFrame([snapshot(stamp, B)])
+        else:
+            yield pl.DataFrame([snapshot(stamp, B)])
+            raise RuntimeError("incomplete daily response")
+
+    monkeypatch.setattr(market.kline_sync, "daily_batch_available", lambda _: True)
+    monkeypatch.setattr(market.kline_sync, "iter_daily_frames", provider)
+    assert set(market._verify_bars(object(), pending)) == {(A, DAY)}
+    assert requests == [(DAY, [A, B]), (previous, [B])]
 
 
 def test_routes_preview_is_read_only_and_revision_prevents_lost_update(workspace):
@@ -678,7 +708,7 @@ def _market_bars(*, weak=False, count=1000, auction=False):
 def test_daily_confirmation_can_restore_after_missing_closing_breadth(workspace, monkeypatch):
     from app.services.holding_market import Window
 
-    t = workspace.now.replace(hour=15)
+    t = workspace.now.replace(hour=15, minute=30)
     monkeypatch.setattr(workspace.service, "cn_now", lambda: t)
     previous = DAY - timedelta(days=3)
     window = Window(DAY, {A: history()}, {A: quote(10.3, at=t)}, "核验日线", previous)
@@ -768,7 +798,7 @@ def test_sector_cannot_replace_the_market_or_use_an_auction_quote(workspace):
 
 
 def test_missing_market_does_not_delay_a_confirmed_reduction(workspace, monkeypatch):
-    at = workspace.now.replace(hour=15)
+    at = workspace.now.replace(hour=15, minute=30)
     monkeypatch.setattr(workspace.service, "cn_now", lambda: at)
     w = workspace.watch
     w.save(plan(leg(fills=[trade()]), baseline_value=7000, wecom=True), "")
@@ -778,3 +808,59 @@ def test_missing_market_does_not_delay_a_confirmed_reduction(workspace, monkeypa
     w.offer(settled=True)
     assert [x["type"] for x in workspace.pushed].count("reduce") == 1
     assert not any(x["type"] == "restore" for x in workspace.pushed)
+
+
+@pytest.mark.parametrize("clock", ["14:59:57", "15:00:01", "15:29:59"])
+def test_fresh_timestamp_on_an_auction_price_is_not_a_close(workspace, monkeypatch, clock):
+    from app.services.holding_market import _final_bar, closing_market
+
+    day_end = datetime.fromisoformat(f"{DAY}T15:30:00+08:00")
+    stale = datetime.fromisoformat(f"{DAY}T{clock}+08:00")
+    watch = workspace.watch
+    watch.save(plan(wecom=True), "")
+    monkeypatch.setattr(
+        workspace.service, "cn_now", lambda: max(stale, day_end.replace(minute=0, second=1))
+    )
+    before = snapshot(stale, price=9.40)
+    assert _final_bar(before) is None
+    assert _final_bar({**before, "quote_ts": None}).price == 9.40
+    assert _final_bar(snapshot(day_end, price=9.88)).price == 9.88
+    watch.offer(pl.DataFrame([before]), None, pl.DataFrame(), final=True)
+    assert watch.status()["report"]["value"] is None
+    assert [r["type"] for r in workspace.pushed] == ["missing_close"]
+    assert "9.40" not in workspace.calls[0][1]
+    actual = _market_bars().with_columns(
+        pl.when(pl.col("date") == DAY)
+        .then(pl.lit(int(stale.timestamp() * 1000)))
+        .otherwise(None)
+        .alias("raw_quote_ts")
+    )
+    workspace.repo.get_backtest_raw_daily = lambda *a, **kw: actual
+    workspace.repo.get_backtest_corporate_actions = lambda *a: None
+    assert closing_market(workspace.repo, plan(), DAY - timedelta(days=3), DAY)[0] is None
+
+
+def test_pipeline_failure_still_offers_a_narrow_holding_recheck(workspace, monkeypatch):
+    from app.jobs import daily_pipeline
+
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("daily provider unavailable")
+
+    monkeypatch.setattr(daily_pipeline.instrument_sync, "sync_instruments", unavailable)
+    at = workspace.now.replace(hour=16)
+    monkeypatch.setattr(daily_pipeline, "cn_now", lambda: at)
+    monkeypatch.setattr(workspace.service, "cn_now", lambda: at)
+    monkeypatch.setattr(
+        daily_pipeline,
+        "_get_app_state",
+        lambda: SimpleNamespace(
+            quote_service=SimpleNamespace(holding_watch=workspace.watch), repo=workspace.repo
+        ),
+    )
+    workspace.watch.save(plan(wecom=True), "")
+    with pytest.raises(RuntimeError, match="daily provider unavailable"):
+        daily_pipeline.run_now(workspace.repo, None)
+    assert [e["type"] for e in workspace.pushed] == ["reduce"]
+    with pytest.raises(RuntimeError, match="daily provider unavailable"):
+        daily_pipeline.run_now(workspace.repo, None)
+    assert len(workspace.calls) == 1

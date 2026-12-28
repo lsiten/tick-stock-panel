@@ -208,6 +208,28 @@ def run_now(
         不再全市场重拉)。None = 全标的池。仅作用于日K (kline_daily) 阶段;
         ETF/指数族沿用各自的全量口径。
     """
+    started = cn_now().date()
+    try:
+        return _run_daily(repo, capset, on_progress, override_start_date, override_symbols)
+    finally:
+        # An unrelated symbol can abort the batch before settlement. The watch can
+        # still verify its own symbols without writing bars or masking that failure.
+        try:
+            state = _get_app_state()
+            watch = getattr(getattr(state, "quote_service", None), "holding_watch", None)
+            if watch is not None and getattr(state, "repo", None) is repo and cn_now().date() == started:
+                watch.offer(settled=True)
+        except Exception as exc:  # noqa: BLE001 — a notification must never change pipeline status
+            logger.warning("持仓收盘复核未提交 (%s)", type(exc).__name__)
+
+
+def _run_daily(
+    repo: KlineRepository,
+    capset: CapabilitySet,
+    on_progress: ProgressCb | None,
+    override_start_date: date | None,
+    override_symbols: list[str] | None,
+) -> dict:
     emit = on_progress or _noop
     skipped: list[str] = []
     # 阶段软失败累积: 下列阶段 try/except 吞异常以不中断管道, 但失败即代表数据可能陈旧。
@@ -788,14 +810,6 @@ def run_now(
             logger.warning("compute_mainline failed (soft): %s", e)
             stage_errors.append(f"compute_mainline: {e}")
             skipped.append("mainline")
-
-    # Per-symbol closing quotes can still be auction snapshots. Recheck once the
-    # selected provider has published daily bars, entirely outside paper settlement.
-    if cn_now().date() == today:
-        quotes = getattr(_get_app_state(), "quote_service", None)
-        watch = getattr(quotes, "holding_watch", None)
-        if watch is not None:
-            watch.offer(settled=True)
 
     # Step 2.8: 模拟盘结算: ETF 登记权益 → 顺延单撮合 → 股票除权及 ETF 红利到账 → 定版净值。
     # 幂等: 重跑同日不会重复成交/二次除权 (订单状态与 corp_action 台账守卫)。

@@ -9,6 +9,7 @@ from decimal import ROUND_HALF_UP, Decimal
 from math import isfinite
 
 import polars as pl
+from tivelo_data.legacy.daily_validation import CLOSE_CUTOFF
 
 from app.forecasting.calendar import training_sessions
 from app.market_time import CN_TZ
@@ -76,7 +77,8 @@ def _fresh(row: dict, now: datetime, final: bool) -> Quote | None:
     ):
         return None
     if final:
-        if now.time() < time(15) or at.time() < time(15):
+        # A refreshed server timestamp can still carry the pre-auction price and volume.
+        if now.time() < CLOSE_CUTOFF or at.time() < CLOSE_CUTOFF:
             return None
     elif (
         _session(now.time()) not in ("morning", "afternoon")
@@ -110,7 +112,7 @@ def live_quotes(
     sample, observed = pl.DataFrame(), {}
     if daily.height >= 1000 and "prev_close" in daily.columns:
         earliest = (
-            datetime.combine(now.date(), time(15), CN_TZ)
+            datetime.combine(now.date(), CLOSE_CUTOFF, CN_TZ)
             if final
             else max(
                 now - timedelta(seconds=120),
@@ -168,13 +170,22 @@ def closing_market(repo, plan: Plan, previous: date | None, day: date) -> tuple[
             return None, "市场收盘样本不足"
         stamp = pl.col("raw_quote_ts")
         close_ms = (
-            pl.col("date").dt.combine(time(15)).dt.replace_time_zone("Asia/Shanghai").dt.epoch("ms")
+            pl.col("date")
+            .dt.combine(CLOSE_CUTOFF)
+            .dt.replace_time_zone("Asia/Shanghai")
+            .dt.epoch("ms")
+        )
+        next_day_ms = (
+            (pl.col("date") + timedelta(days=1))
+            .cast(pl.Datetime)
+            .dt.replace_time_zone("Asia/Shanghai")
+            .dt.epoch("ms")
         )
         good = raw.filter(
             pl.col("symbol").str.ends_with(".SH") | pl.col("symbol").str.ends_with(".SZ"),
             pl.col("raw_close").is_finite() & (pl.col("raw_close") > 0),
             pl.col("raw_volume").is_finite() & (pl.col("raw_volume") > 0),
-            stamp.is_null() | stamp.is_between(close_ms, close_ms + 9 * 3600_000, closed="left"),
+            stamp.is_null() | stamp.is_between(close_ms, next_day_ms, closed="left"),
         )
         prior = good.filter(pl.col("date") == previous).select("symbol", prev_close="raw_close")
         current = good.filter(pl.col("date") == day).select("symbol", close="raw_close")
@@ -204,7 +215,7 @@ def _settled(row: dict) -> bool:
     if row.get("quote_ts") is None:
         return True
     at = _time(row["quote_ts"])
-    return bool(at and at.date() == row["date"] and at.time() >= time(15))
+    return bool(at and at.date() == row["date"] and at.time() >= CLOSE_CUTOFF)
 
 
 def _final_bar(row: dict) -> Quote | None:
@@ -214,11 +225,39 @@ def _final_bar(row: dict) -> Quote | None:
     return _quote(row, datetime.combine(day, time(15), CN_TZ))
 
 
+def _verify_bars(caps, pending: dict[date, list[str]]) -> dict[tuple[str, date], Quote]:
+    """Only recheck the affected symbol/date pairs. Never write to the history store."""
+    if not pending or caps is None or not kline_sync.daily_batch_available(caps):
+        return {}
+    verified = {}
+    # A prolonged outage needs a regular data repair, not a full download on every preview.
+    for session in sorted(pending, reverse=True)[:2]:
+        symbols = pending[session]
+        replacements = {}
+        try:
+            for frame in kline_sync.iter_daily_frames(
+                symbols,
+                caps,
+                start_time=datetime.combine(session, time.min, CN_TZ),
+                end_time=datetime.combine(session, time.max, CN_TZ),
+                history=True,
+            ):
+                for row in frame.iter_rows(named=True):
+                    if row["symbol"] in symbols and row["date"] == session:
+                        key = (row["symbol"], session)
+                        replacements[key] = _final_bar(row) if key not in replacements else None
+        except Exception as exc:  # noqa: BLE001 — never promote partial or unconfirmed results
+            logger.warning("持仓监控日线核验失败 (%s)", type(exc).__name__)
+            break
+        verified.update((key, q) for key, q in replacements.items() if q is not None)
+    return verified
+
+
 def load_window(repo, caps, plan: Plan, now: datetime, *, completed: bool) -> Window:
     """Live decisions exclude today's bar. A completed preview uses the last settled session."""
     symbols = [p.symbol for p in plan.positions]
     end = now.date()
-    if completed and now.time() < time(15, 30):
+    if completed and now.time() < CLOSE_CUTOFF:
         end -= timedelta(days=1)
     start = end - timedelta(days=95)
     venues = {"XSHE" if k.endswith(".SZ") else "XSHG" for k in symbols}
@@ -236,34 +275,27 @@ def load_window(repo, caps, plan: Plan, now: datetime, *, completed: bool) -> Wi
         for action in changes.iter_rows(named=True):
             ex_dates.setdefault(action["symbol"], set()).add(action["trade_date"])
     by_key = {}
+    pending: dict[date, list[str]] = {}
     for item in raw.iter_rows(named=True):
         key = (item["symbol"], item["date"])
         if key in by_key:
             raise ValueError("日线有重复记录，请先核验数据")
         by_key[key] = _final_bar({k.removeprefix("raw_"): v for k, v in item.items()})
+        # An unconfirmed auction snapshot can otherwise disable an entire 20-day window.
+        if (
+            dates[-21] <= item["date"] < cutoff
+            and item["symbol"] in symbols
+            and item.get("raw_quote_ts") is not None
+            and not by_key[key]
+        ):
+            pending.setdefault(item["date"], []).append(item["symbol"])
     source = "本地原始日线"
-    # Some feeds freeze at 14:59:57. Only request missing/unconfirmed final bars, never
-    # promote an auction quote via the full-market timestamp tolerance or overwrite Parquet.
     missing = [k for k in symbols if not by_key.get((k, cutoff))]
-    if missing and caps is not None and kline_sync.daily_batch_available(caps):
-        try:
-            replacements = {}
-            for frame in kline_sync.iter_daily_frames(
-                missing,
-                caps,
-                start_time=datetime.combine(cutoff, time.min, CN_TZ),
-                end_time=datetime.combine(cutoff, time.max, CN_TZ),
-                history=True,
-            ):
-                for row in frame.iter_rows(named=True):
-                    if row["symbol"] in missing and row["date"] == cutoff:
-                        key = (row["symbol"], cutoff)
-                        replacements[key] = _final_bar(row) if key not in replacements else None
-            if any(replacements.values()):
-                source += f" / {preferences.get_daily_data_provider()} 日线核验"
-                by_key.update(replacements)
-        except Exception as exc:  # noqa: BLE001 — an unavailable provider must not promote the stale row
-            logger.warning("持仓监控日线核验失败 (%s)", type(exc).__name__)
+    if missing:
+        pending[cutoff] = missing
+    if verified := _verify_bars(caps, pending):
+        by_key.update(verified)
+        source += f" / {preferences.get_daily_data_provider()} 日线核验"
     histories, closes = {}, {}
     for symbol in symbols:
         bars = []
