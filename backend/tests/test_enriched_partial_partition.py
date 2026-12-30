@@ -123,6 +123,17 @@ def test_duplicate_daily_rows_do_not_require_duplicate_enriched_rows(tmp_path):
     assert _prune_partial_enriched_partitions(daily, enriched) == []
 
 
+def test_duplicate_enriched_rows_cannot_hide_behind_complete_coverage(tmp_path):
+    daily = tmp_path / "daily"
+    enriched = tmp_path / "enriched"
+    _write_partition(daily, "2026-09-07", ["a", "b"])
+    _write_partition(enriched, "2026-09-07", ["a", "b", "b"])
+    path = enriched / "date=2026-09-07" / "part.parquet"
+    before = path.read_bytes()
+    assert _prune_partial_enriched_partitions(daily, enriched, remove=False) == ["2026-09-07"]
+    assert path.read_bytes() == before
+
+
 @pytest.mark.parametrize("missing", ["symbol", "open", "high"])
 def test_missing_daily_required_column_does_not_delete(tmp_path, missing):
     daily = tmp_path / "daily"

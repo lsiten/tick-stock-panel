@@ -39,7 +39,7 @@ ProgressCb = Callable[..., None]
 
 
 def _prune_partial_enriched_partitions(daily_dir: Path, enriched_dir: Path, *, remove: bool = True) -> list[str]:
-    """删除 symbol 覆盖不完整的 enriched 日期分区, 返回被删的日期 (#223)。
+    """找出 symbol 缺失或重复的 enriched 日期分区，按需移除 (#223)。
 
     自选实时路径会在全市场 enriched 生成前提前创建当日分区 (只有几只自选),
     仅按日期目录计数比较会把它误判为完整分区而跳过计算, 造成日K缺失与
@@ -66,12 +66,15 @@ def _prune_partial_enriched_partitions(daily_dir: Path, enriched_dir: Path, *, r
                 daily = pl.read_parquet(path, glob=False, columns=columns)
                 expected.update(filter_halt_days(daily)["symbol"].drop_nulls().to_list())
             actual: set[str] = set()
+            count = 0
             for path in part.glob("*.parquet"):
-                actual.update(pl.read_parquet(path, glob=False, columns=["symbol"])["symbol"].drop_nulls().to_list())
+                codes = pl.read_parquet(path, glob=False, columns=["symbol"])["symbol"].drop_nulls()
+                count += len(codes)
+                actual.update(codes.to_list())
         except Exception as e:
             logger.warning("enriched 覆盖检查跳过 %s, 保留分区: %s", part.name, e)
             continue
-        if expected - actual:
+        if expected - actual or (expected and count != len(actual)):
             if remove:
                 shutil.rmtree(part, ignore_errors=True)
             pruned.append(part.stem.split("=")[1])

@@ -32,6 +32,7 @@ from app.enriched_generation import (
     EnrichedPublication,
     enriched_publication_incomplete,
 )
+from app.indicators.incremental import load_incremental_daily
 from app.market_time import cn_today
 from app.parquet import parquet_glob, scan_daily_parquet, scan_enriched_parquet, scan_parquet_compat
 from app.price_limits import (
@@ -1648,8 +1649,8 @@ def _run_pipeline_impl(data_dir: Path | None = None,
           读全部 kline_daily, 全部重写 enriched 分区。
           用于首次同步、往前扩展历史。
       - 向后增量 (new_dates_only=True):
-          只读 enriched 中尚不存在的日期分区对应的 daily 数据,
-          为所有标的生成新的 enriched 分区;
+          按新增和待修复日期从原始日线读取计算窗口,
+          只为目标日期生成新的 enriched 分区;
           若同时传 symbols, 还会对这些个股的全部已有日期做重算
           (因为除权因子链变了,历史数据的复权比例也要更新)。
       - 除权因子增量 (symbols 指定, new_dates_only=False):
@@ -1711,25 +1712,8 @@ def _run_pipeline_impl(data_dir: Path | None = None,
         if new_date_dirs:
             # 计算阶段可能持续数分钟且不写分区, 先续一次心跳再开始。
             publication.heartbeat()
-            raw_new = scan_daily_parquet(parquet_glob(new_date_dirs[0], "*.parquet"), cast_options=_cast)
-            for nd in new_date_dirs[1:]:
-                raw_new = pl.concat([raw_new, scan_daily_parquet(parquet_glob(nd, "*.parquet"), cast_options=_cast)], how="diagonal_relaxed")
-            raw_new = raw_new.sort(["symbol", "date"]).collect(streaming=True)
-
-            # 增量模式: 只算新日期, 但指标需要历史窗口
-            # 读已有 enriched 最近 60 天作为历史前缀
-            sym_list = raw_new["symbol"].unique().to_list()
-            hist_df = _load_recent_history(enriched_base, sym_list, days=60)
-
-            # 合并历史 + 新数据
-            if not hist_df.is_empty():
-                # 只取基础行情列做历史前缀
-                hist_cols = [c for c in ["symbol", "date", "open", "high", "low", "close",
-                                         "volume", "amount", "raw_close", "raw_high", "raw_low"]
-                             if c in hist_df.columns]
-                raw_full = pl.concat([hist_df.select(hist_cols), raw_new], how="diagonal_relaxed")
-            else:
-                raw_full = raw_new
+            targets = {date.fromisoformat(nd.name.removeprefix("date=")) for nd in new_date_dirs}
+            raw_full = load_incremental_daily(daily_dir, targets)
 
             enriched_new = _compute_storage_batches(
                 raw_full,
@@ -1738,14 +1722,7 @@ def _run_pipeline_impl(data_dir: Path | None = None,
                 historical_shares=historical_shares,
             )
 
-            # 只保留新日期的行
-            new_date_set = set()
-            for nd in new_date_dirs:
-                ds = nd.stem.split("=")[1]
-                new_date_set.add(ds)
-            enriched_new = enriched_new.filter(
-                pl.col("date").map_elements(lambda x: x.isoformat(), return_dtype=pl.Utf8).is_in(list(new_date_set))
-            )
+            enriched_new = enriched_new.filter(pl.col("date").is_in(sorted(targets)))
 
             t_new = _t.perf_counter()
             logger.info("增量计算: %d 个新日期, %d 行, 耗时 %.2fs",
@@ -1762,7 +1739,7 @@ def _run_pipeline_impl(data_dir: Path | None = None,
                     written += date_df.height
                 t_write_new = _t.perf_counter()
                 logger.info("增量写入: %.2fs, %d 行", t_write_new - t_new, written)
-            del raw_new, hist_df, raw_full, enriched_new
+            del raw_full, enriched_new
 
         # 3. 受除权因子影响的个股: 重算全部已有日期 (累积因子链变了)
         if symbols:
@@ -2008,36 +1985,6 @@ def _load_factors(factor_path: Path) -> pl.DataFrame:
         return pl.read_parquet(factor_path, glob=False)
     except Exception as e:  # noqa: BLE001
         logger.warning("复权因子读取失败: %s", e)
-        return pl.DataFrame()
-
-
-def _load_recent_history(enriched_base: Path, symbols: list[str], days: int) -> pl.DataFrame:
-    """从已有 enriched parquet 加载最近 N 天的历史数据(用于增量模式的指标计算窗口)。
-
-    只读基础行情列, 作为指标计算的历史前缀。
-    """
-    from datetime import date, timedelta
-    cutoff = date.today() - timedelta(days=days + 30)  # 多读 30 天余量
-
-    cast_options = pl.ScanCastOptions(integer_cast="allow-float")
-    try:
-        lf = (
-            scan_enriched_parquet(
-                parquet_glob(enriched_base),
-                cast_options=cast_options,
-            )
-            .filter(
-                (pl.col("symbol").is_in(symbols))
-                & (pl.col("date") >= cutoff)
-            )
-            .sort(["symbol", "date"])
-        )
-        hist_cols = [c for c in ["symbol", "date", "open", "high", "low", "close",
-                                 "volume", "amount", "raw_close", "raw_high", "raw_low"]
-                    if c in lf.schema]
-        return lf.select(hist_cols).collect()
-    except Exception as e:  # noqa: BLE001
-        logger.warning("历史数据加载失败: %s", e)
         return pl.DataFrame()
 
 
