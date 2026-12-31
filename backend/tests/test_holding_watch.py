@@ -651,6 +651,29 @@ def test_disabled_plan_never_subscribes_and_targeted_feed_includes_enabled_watch
     assert qs._wanted_quotes()["stock"] == {A}
 
 
+def test_holding_and_paper_etf_demand_coexist_without_mutating_the_watchlist(workspace, monkeypatch):
+    from app.services.quote_service import QuoteService
+    from app.strategy import paper
+
+    repo = workspace.repo
+    repo.get_index_symbol_set = lambda: {"000300.SH"}
+    repo.get_etf_instruments = lambda: pl.DataFrame({"symbol": ["510300.SH"]})
+    repo.get_etf_symbol_set = lambda: {"510300.SH"}
+    service = QuoteService()
+    service.set_repo(repo)
+    demand = {B, "000300.SH"}
+    monkeypatch.setattr(service._quote_demand, "symbols", lambda *_: demand)
+    monkeypatch.setattr(paper, "pending_etf_symbols", lambda *_: {"159919.SZ", "510300.SH"})
+    watch = service.holding_watch
+    watch.save(plan(sector_etfs=["510300.SH"]), "")
+    assert service._wanted_quotes() == {
+        "stock": {A, B}, "index": {"000300.SH"}, "etf": {"510300.SH", "159919.SZ"},
+    }
+    watch.save(plan(enabled=False), watch.status()["revision"])
+    assert service._wanted_quotes()["stock"] == {B}
+    assert demand == {B, "000300.SH"}
+
+
 def test_no_evaluation_in_auction_lunch_or_weekend(workspace, monkeypatch):
     watch = workspace.watch
     watch.save(plan(), "")
