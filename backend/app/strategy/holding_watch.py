@@ -15,6 +15,8 @@ from typing import Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+_MAX_LIVE_GAP_SECONDS = 120
+
 
 class _Input(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
@@ -213,9 +215,18 @@ def _decision(
         # Require an observed rebound and subsequent retreat, not the daily high/low order.
         now = q.at.timestamp()
         session = "am" if q.at.hour < 12 else "pm"
-        if trace.get("session") != session:
+        last = trace.get("last")
+        # Never extend a break through missing observations. A correction at the same
+        # timestamp cannot establish the order of the high and the retreat.
+        if (
+            trace.get("session") != session
+            or last is None
+            or not 0 <= now - last <= _MAX_LIVE_GAP_SECONDS
+            or (now == last and price != trace.get("last_price"))
+        ):
             trace.clear()
             trace.update(since=now, low=price, peak=price, session=session)
+        trace.update(last=now, last_price=price)
         if price < trace["low"] and not trace.get("rallied"):
             trace.update(low=price, peak=price)
         trace["peak"] = max(trace["peak"], price)
@@ -328,7 +339,7 @@ def _track_reentry(row: dict, q: Quote, signal: dict, buy_block: str | None) -> 
         # Never count the same quote twice, bridge lunch or infer a continuous move
         # across a gap longer than the live quote freshness window.
         now = q.at.timestamp()
-        if "last" not in signal or not 0 <= now - signal["last"] <= 120:
+        if "last" not in signal or not 0 <= now - signal["last"] <= _MAX_LIVE_GAP_SECONDS:
             signal["since"] = now
         signal["last"] = now
         if now - signal["since"] < (120 if eligible else 60):

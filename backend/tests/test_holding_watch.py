@@ -121,9 +121,35 @@ def test_break_warns_once_and_recovery_is_not_a_sale():
 def test_swing_needs_a_real_failed_rebound_or_a_confirmed_close():
     p, state = plan(leg(style="swing")), {}
     assert check(p, {A: quote(9.55)}, state)["rows"][0]["action"] == "warning"
+    assert check(p, {A: quote(9.52, 2)}, state)["rows"][0]["action"] == "warning"
     assert check(p, {A: quote(9.50, 4)}, state)["rows"][0]["action"] == "warning"
     check(p, {A: quote(9.59, 5)}, state)
     assert check(p, {A: quote(9.53, 6)}, state)["rows"][0]["action"] == "reduce"
+
+
+@pytest.mark.parametrize("minutes", [(0, 1, 29), (0, 2, 4, 4), (0, 2, 4, 3)])
+def test_intraday_reduction_does_not_bridge_outages_or_conflicting_timestamps(minutes):
+    p, state = plan(leg(style="swing")), {}
+    for m in minutes[:-2]:
+        check(p, {A: quote(9.50, m)}, state)
+    check(p, {A: quote(9.59, minutes[-2])}, state)
+    after = check(p, {A: quote(9.51, minutes[-1])}, state)
+    assert after["rows"][0]["action"] == "warning"
+    assert not after["rows"][0]["suggested"]
+    assert not after["events"]
+    # A verified closing bar is still independent evidence.
+    close = check(p, {A: quote(9.51, at=quote().at.replace(hour=15))}, state, final=True)
+    assert [e["key"] for e in close["events"]] == ["reduce"]
+
+
+def test_intraday_reduction_restarts_after_gap_and_ignores_identical_ticks():
+    p, state = plan(leg(style="swing")), {}
+    for minute, price in [(0, 9.55), (4, 9.50), (5, 9.59), (5, 9.59), (6, 9.53)]:
+        result = check(p, {A: quote(price, minute)}, state)
+        assert result["rows"][0]["action"] == "warning"
+    confirmed = check(p, {A: quote(9.52, 7)}, state)
+    assert [e["key"] for e in confirmed["events"]] == ["reduce"]
+    assert not check(p, {A: quote(9.52, 7)}, state)["events"]
 
 
 def test_swing_reentry_requires_reversal_spread_market_and_available_budget():
@@ -420,6 +446,32 @@ def test_reentry_notification_state_survives_restart_without_inventing_fills(wor
     assert "暂停" in workspace.calls[-1][1] and "10.20" in workspace.calls[-1][1]
     assert w.status()["plan"] == p
     assert w.status()["report"]["rows"][0]["shares"] == 700
+
+
+def test_restarted_watch_does_not_send_a_reduction_on_the_first_quote_after_an_outage(
+    workspace, monkeypatch,
+):
+    p = plan(leg(style="swing"), baseline_value=11500, wecom=True)
+    workspace.watch.save(p, "")
+
+    def tick(minute, price):
+        now = workspace.now.replace(minute=minute)
+        monkeypatch.setattr(workspace.service, "cn_now", lambda: now)
+        watch = workspace.build()
+        watch.offer(pl.DataFrame([snapshot(now, price=price)]))
+        assert not watch.status()["issue"]
+        return watch.status()["report"]["rows"][0]
+
+    tick(0, 9.50)
+    tick(1, 9.59)
+    assert tick(29, 9.51)["suggested"] == 0
+    assert [e["type"] for e in workspace.pushed] == ["warning"]
+    assert len(workspace.calls) == 1
+    tick(31, 9.59)
+    assert tick(32, 9.51)["action"] == "reduce"
+    tick(32, 9.51)
+    assert [e["type"] for e in workspace.pushed] == ["warning", "reduce"]
+    assert len(workspace.calls) == 2
 
 
 def test_stale_member_close_requires_daily_confirmation_and_no_duplicate(workspace, monkeypatch):
