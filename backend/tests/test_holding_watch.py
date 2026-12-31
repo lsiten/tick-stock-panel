@@ -624,6 +624,47 @@ def test_annual_review_excludes_the_signal_day_and_resets_on_gaps(monkeypatch):
     assert out[A] == dict(days=31, expected=32, broken=1, recovered=1, drawdown=0.08)
 
 
+def test_first_session_of_2027_uses_the_last_2026_close_offline(workspace, monkeypatch):
+    from app.forecasting import calendar
+    from app.services import holding_market
+
+    before = datetime(2026, 12, 31, 16, tzinfo=CN_TZ)
+    opening = datetime(2027, 1, 4, 9, 45, tzinfo=CN_TZ)
+    venues = {"XSHE", "XSHG"}
+    monkeypatch.setattr(calendar.custom, "is_custom_provider", lambda *_: False)
+    assert calendar.next_session(before, venues) == (opening.date(), before.date())
+    days = calendar.session_days(opening.date() - timedelta(days=95), before.date(), before, venues)
+    quotes = pl.DataFrame([
+        dict(symbol=symbol, date=day, raw_high=10.1, raw_low=9.8, raw_close=10.0,
+             raw_volume=1000.0, raw_amount=1000000.0, raw_quote_ts=None)
+        for symbol in (A, B)
+        for day in days
+    ])
+    workspace.repo.get_backtest_raw_daily = lambda *a, **kw: quotes
+    workspace.repo.get_backtest_corporate_actions = lambda *a: None
+    holdings = plan(leg(), leg(B))
+    with pytest.raises(ValueError, match="尚未确认开市"):
+        holding_market.load_window(
+            workspace.repo, None, holdings, opening - timedelta(days=3), completed=False
+        )
+    for t, completed, day in (
+        (opening - timedelta(days=2), True, before.date()),
+        (opening, False, opening.date()),
+    ):
+        window = holding_market.load_window(
+            workspace.repo, None, holdings, t, completed=completed
+        )
+        assert window.day == day
+        for symbol in (A, B):
+            assert len(window.history[symbol]) >= 20
+            if completed:
+                assert window.closes[symbol].price == 10.0
+            else:
+                assert window.previous == before.date()
+                assert window.history[symbol][-1].day == before.date()
+                assert not window.closes
+
+
 def test_tomorrow_levels_use_verified_close_without_looking_ahead():
     p = plan(leg(fills=[trade()], style="swing"), baseline_value=7000)
     current = check(p, {A: quote(9.2)}, final=True)["rows"][0]

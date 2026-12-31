@@ -161,7 +161,7 @@ def test_identity_and_explicit_version_pin_are_deterministic():
     with pytest.raises(TiveloError) as error:
         load_calendar_preset(version="2026.1.0", expected_sha256="0" * 64)
     assert error.value.code == ErrorCode.ARTIFACT_CORRUPT
-    for version in ("latest", "2027.1.0", "../../README.md"):
+    for version in ("latest", "2028.1.0", "../../README.md"):
         with pytest.raises(TiveloError) as error:
             load_calendar_preset(version=version)
         assert error.value.code == ErrorCode.RULES_UNAVAILABLE
@@ -169,6 +169,47 @@ def test_identity_and_explicit_version_pin_are_deterministic():
     changed["contents"]["years"][0]["closures"][0]["end"] = "2024-01-02"
     with pytest.raises(ValidationError):
         CalendarPreset.model_validate(changed)
+
+
+def test_2027_release_preserves_historical_sources_and_sessions():
+    previous = load_calendar_preset(version="2026.2.0").contents
+    current = load_calendar_preset(version="2027.1.0").contents
+    assert current.schedules == previous.schedules
+    assert tuple(y for y in current.years if y.year < 2027) == previous.years
+    assert all(source in current.sources for source in previous.sources)
+
+
+@pytest.mark.parametrize("venue", ["XSHG", "XSHE", "XBSE"])
+def test_announced_2027_sessions_and_year_boundary(venue):
+    preset = load_calendar_preset(version="2027.1.0")
+    year = compile_calendar(
+        preset, venue_id=venue, start=date(2026, 12, 31), end=date(2027, 12, 31)
+    )
+    calendar = CNCalendar(year)
+    as_of = utc("2026-12-24T00:00:00+08:00")
+    with pytest.raises(TiveloError) as early:
+        calendar.is_open(date(2027, 1, 4), as_of=utc("2026-12-23T23:59:59+08:00"))
+    assert early.value.code == ErrorCode.FUTURE_INFORMATION
+    assert calendar.next_trading_open(date(2026, 12, 31), as_of=as_of) == utc(
+        "2027-01-04T09:30:00+08:00"
+    )
+    sessions = calendar.trading_days(date(2027, 1, 1), date(2027, 12, 31), as_of=as_of)
+    assert len(sessions) == 243
+    for start, reopen in [
+        ("01-01", "01-04"), ("02-05", "02-15"), ("04-03", "04-06"),
+        ("05-01", "05-06"), ("06-09", "06-10"), ("09-15", "09-16"),
+        ("10-01", "10-08"),
+    ]:
+        left = date.fromisoformat("2027-" + start)
+        right = date.fromisoformat("2027-" + reopen)
+        assert [s.trading_date for s in calendar.trading_days(left, right, as_of=as_of)] == [right]
+    for weekend in ("01-31", "02-14", "05-08", "09-26", "10-09"):
+        assert not calendar.is_open(date.fromisoformat("2027-" + weekend), as_of=as_of)
+    with pytest.raises(TiveloError) as outside:
+        compile_calendar(
+            preset, venue_id=venue, start=date(2027, 12, 31), end=date(2028, 1, 1)
+        )
+    assert outside.value.code == ErrorCode.DATA_COVERAGE_INSUFFICIENT
 
 
 def test_declared_sources_and_history_are_present():

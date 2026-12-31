@@ -68,6 +68,8 @@ from tivelo_market_cn.legacy import market_time, price_limits
 
 可选的 `cn.equity.auction-calendar` **2026.1.0** 覆盖 `XSHG`、`XSHE` 的 **2024-01-01 至 2026-12-31** 已公告股票常规竞价安排。**2026.2.0** 增加同一日期范围的北交所预设。资源随 wheel/sdist 发行，来源保存 URL、原始内容摘要、发布时间精度和抓取时间。日线默认使用快照自带的日期，即使没有选择这项预设也能运行。[北交所 2024 年公告](https://www.bse.cn/important_news/200020235.html) · [2025 年公告](https://www.bse.cn/important_news/200024437.html) · [2026 年公告](https://www.bse.cn/important_news/200027428.html)
 
+**2027.1.0** 保留旧版历史，将沪、深、北三所的股票常规竞价日历延长至 **2027-12-31**。根据三所 2026 年 12 月 23 日公告，2027 年安排从北京时间 12 月 24 日零时起可用于计算。元旦后首个交易日为 1 月 4 日，上一交易日为 2026 年 12 月 31 日。调休周末仍然休市。该版本仅扩展日历，不延长费用、证券状态或其他规则的覆盖期。公告见[上交所](https://www.sse.com.cn/disclosure/announcement/general/c/c_20261223_10841920.shtml)、[深交所](https://www.szse.cn/disclosure/notice/general/t20261223_624535.html)和[北交所](https://www.bse.cn/important_news/200030305.html)。
+
 ```python
 from datetime import date
 from tivelo_market_cn.calendar import CNCalendar
