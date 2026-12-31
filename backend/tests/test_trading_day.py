@@ -41,6 +41,63 @@ def test_weekend_returns_false_without_probing(monkeypatch):
     assert is_trading_day(sun) is False
 
 
+def test_announced_new_year_closure_needs_no_network(monkeypatch):
+    holiday = datetime(2027, 1, 1, 9, 31, tzinfo=CN)
+    _no_probes(monkeypatch)
+    assert is_trading_day(holiday) is False
+    assert trading_day.cached_verdict(holiday) is False
+
+
+@pytest.mark.parametrize("quote_verdict", [True, False, None])
+def test_lagging_calendar_cannot_suppress_first_session_quotes(monkeypatch, quote_verdict):
+    from types import SimpleNamespace
+
+    from app.data_providers import custom
+
+    now = datetime(2027, 1, 4, 9, 31, tzinfo=CN)
+    provider = SimpleNamespace(trading_days=lambda: {date(2026, 12, 31)})
+    monkeypatch.setattr(custom, "is_custom_provider", lambda name: name == "fuyao")
+    monkeypatch.setattr(custom, "get_provider", lambda _: provider)
+    seen = []
+
+    def quotes(at):
+        seen.append(at)
+        return quote_verdict
+
+    monkeypatch.setattr(trading_day, "_probe_tickflow", quotes)
+    assert is_trading_day(now) is quote_verdict
+    assert trading_day.cached_verdict(now) is quote_verdict
+    assert is_trading_day(now) is quote_verdict
+    assert seen == [now]
+
+
+def test_unreadable_announcement_keeps_live_probe_available(monkeypatch):
+    from tivelo_contracts.errors import ErrorCode, TiveloError
+
+    def unavailable():
+        raise TiveloError(ErrorCode.ARTIFACT_CORRUPT, "unavailable")
+
+    monkeypatch.setattr(trading_day, "announced_weekday_closures", unavailable)
+    monkeypatch.setattr(trading_day, "_probe_fuyao", lambda _: True)
+    opening = datetime(2027, 1, 4, 9, 31, tzinfo=CN)
+    assert is_trading_day(opening) is True
+    assert trading_day.cached_verdict(opening) is True
+
+
+def test_calendar_membership_is_conclusive_inside_the_returned_range(monkeypatch):
+    from types import SimpleNamespace
+
+    from app.data_providers import custom
+
+    sessions = {date(2026, 12, 31), date(2027, 1, 4)}
+    monkeypatch.setattr(custom, "is_custom_provider", lambda _: True)
+    monkeypatch.setattr(custom, "get_provider", lambda _: SimpleNamespace(trading_days=lambda: sessions))
+    assert trading_day._probe_fuyao(datetime(2026, 12, 30, 10, tzinfo=CN)) is None
+    assert trading_day._probe_fuyao(datetime(2026, 12, 31, 10, tzinfo=CN)) is True
+    assert trading_day._probe_fuyao(datetime(2027, 1, 1, 10, tzinfo=CN)) is False
+    assert trading_day._probe_fuyao(datetime(2027, 1, 4, 10, tzinfo=CN)) is True
+
+
 # ---- 探测链优先级 ----
 
 def test_fuyao_calendar_is_authoritative_even_before_open(monkeypatch):

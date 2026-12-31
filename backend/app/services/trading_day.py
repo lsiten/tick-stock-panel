@@ -5,8 +5,9 @@
 维持现状行为 (周几近似 + 快照新鲜度判据兜底), 不引入新依赖。
 
 探测链 (按确定性排序, 先到先得):
+  0. 周末和本机交易所公告明确的休市日直接停止轮询，其他日期仍需核验。
   1. fuyao 交易日历 (已配置 fuyao 时): GET /api/a-share/calendar/trading-days,
-     今天在近一年交易日列表内 ⇔ 交易日。权威日历, 无时段依赖, 无开盘缓冲问题。
+     仅在返回的日期范围内判断。列表尚未更新到今天时转查行情时间戳。
   2. tickflow 实时行情时间戳: 拉一篮流动性票快照 (单请求), max(timestamp)
      日期 == 今天 ⇔ 交易日。非交易日全市场戳停在上一交易日 (2026-08-29 周六
      实测 5551/5551, 含停牌股 — 戳是快照定版时刻, 非最后成交时刻);
@@ -30,6 +31,8 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from datetime import time as dt_time
 from functools import lru_cache
+
+from tivelo_contracts.errors import TiveloError
 
 from app.market_time import CN_TZ, cn_now
 from app.services.shared_work import SharedWork, WorkBusyError
@@ -89,10 +92,20 @@ def announced_weekday_closures() -> frozenset[date]:
     return frozenset(closures)
 
 
+def _scheduled_closure(now: datetime) -> bool:
+    if now.weekday() >= 5:
+        return True
+    try:
+        return now.date() in announced_weekday_closures()
+    except (ImportError, TiveloError):
+        # 日历包缺失或校验失败时沿用在线探测，不能由此推断开市。
+        return False
+
+
 def cached_verdict(now: datetime | None = None) -> bool | None:
     """Read the current day's verdict without starting network work in API readers."""
     now = now or cn_now()
-    if now.weekday() >= 5:
+    if _scheduled_closure(now):
         return False
     with _CACHE_LOCK:
         if _CACHE.day == now.date() and time.monotonic() - _CACHE.probed_at < _ttl_of(_CACHE.verdict):
@@ -111,7 +124,7 @@ def reset_cache() -> None:
 
 
 def _probe_fuyao(now: datetime) -> bool | None:
-    """fuyao 交易日历: 今天在列表内 ⇔ 交易日。未配置 fuyao / 失败 → None。"""
+    """近一年日历可能还停在上一交易日，范围外缺少记录只能视为未知。"""
     try:
         from app.data_providers import custom as custom_sources
 
@@ -119,7 +132,12 @@ def _probe_fuyao(now: datetime) -> bool | None:
             return None
         provider = custom_sources.get_provider("fuyao")
         days = provider.trading_days()
-        return now.date() in days if days else None
+        if not days:
+            return None
+        today = now.date()
+        if today in days:
+            return True
+        return False if min(days) < today < max(days) else None
     except Exception:  # noqa: BLE001 — 探针失败按未知处理, 不上抛
         return None
 
@@ -151,11 +169,11 @@ def _probe_tickflow(now: datetime) -> bool | None:
 def is_trading_day(now: datetime | None = None) -> bool | None:
     """今天是否 A 股交易日。True=交易日, False=确定休市, None=未知 (维持周几近似)。
 
-    周末零成本直判; 工作日走探测链 (fuyao 日历 → tickflow 时间戳),
+    周末和已公告休市日直接返回 False，其他日期走探测链 (fuyao 日历 → tickflow 时间戳),
     结论按 TTL 缓存。线程安全: 实时行情与分钟增量两个线程共用。
     """
     now = now or cn_now()
-    if now.weekday() >= 5:
+    if _scheduled_closure(now):
         return False
 
     with _CACHE_LOCK:
