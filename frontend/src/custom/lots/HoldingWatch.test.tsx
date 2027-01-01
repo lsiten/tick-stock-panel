@@ -37,7 +37,7 @@ const button = (label: string) => {
 }
 
 async function settle() {
-  await act(async () => { await new Promise(resolve => setTimeout(resolve, 12)) })
+  await act(async () => { await new Promise(resolve => { setTimeout(resolve, 12) }) })
 }
 
 async function render(data: HoldingStatus) {

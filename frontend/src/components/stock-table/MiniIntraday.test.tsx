@@ -37,6 +37,21 @@ function renderAndGetPriceStroke(props: Parameters<typeof MiniIntraday>[0]): str
   return lines[lines.length - 1]?.getAttribute('stroke')
 }
 
+it('keeps the same gradient when minute rows disappear and return between refreshes', () => {
+  const host = document.createElement('div')
+  const root = createRoot(host)
+  cleanup = async () => { await act(async () => root.unmount()) }
+  const update = (rows: MinuteKlineRow[]) => act(() => root.render(<MiniIntraday rows={rows} prevClose={10} />))
+  update(mkRows(3, 10, 0.1))
+  const id = host.querySelector('linearGradient')!.id
+  expect(id).toBeTruthy()
+  update([])
+  expect(host.querySelector('svg')?.getAttribute('aria-label')).toBe('暂无分时')
+  update(mkRows(3, 10, -0.1))
+  expect(host.querySelector('linearGradient')!.id).toBe(id)
+  expect(host.querySelector('polygon')!.getAttribute('fill')).toBe(`url(#${id})`)
+})
+
 it('与详情图一样按累计成交额和成交股数画均价，早盘放量后尾价仍低于均价', () => {
   const rows = [
     { datetime: '2026-10-19 09:31:00', open: 10.8, high: 11, low: 10.8, close: 11, volume: 8, amount: 8720 },

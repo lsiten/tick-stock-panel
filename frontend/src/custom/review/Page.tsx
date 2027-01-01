@@ -9,7 +9,7 @@
  * 归属: 扩展域消费页 (官方), 经 custom/review/extension.tsx 注册路由与导航;
  * 对核心能力均为只读 import (api/QK/组件/状态库), 不承载核心域语义。
  */
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { motion, AnimatePresence } from 'framer-motion'
@@ -105,10 +105,15 @@ export function ReviewPage() {
   // ===== 定时复盘 =====
   const [showSchedule, setShowSchedule] = useState(false)
   const prefs = usePreferences()
-  const reviewSched = prefs.data?.review_schedule ?? { enabled: false, hour: 15, minute: 10 }
+  const reviewSched = useMemo(
+    () => prefs.data?.review_schedule ?? { enabled: false, hour: 15, minute: 10 },
+    [prefs.data?.review_schedule],
+  )
   // 推送渠道是独立的顶层偏好(多选), 与定时 / 实时行情无关, 常驻可单独设置
   // []=不推送; 可多选多个飞书、企微、第三方 Webhook 和邮件。
-  const reviewPushChannels = prefs.data?.review_push_channels ?? []
+  const reviewPushChannels = useMemo(
+    () => prefs.data?.review_push_channels ?? [], [prefs.data?.review_push_channels],
+  )
   const reviewChannelOptions = buildPushChannelOptions(prefs.data, reviewPushChannels)
   const hasUnconfiguredReviewChannel = reviewChannelOptions.some(
     opt => reviewPushChannels.includes(opt.id) && !opt.configured,
@@ -1112,7 +1117,7 @@ function _DtTh({ label, sortKey, sort, onSort, className }: {
   )
 }
 
-function _DtStockTable({ items, tab, onOpenStock }: {
+function DtStockTable({ items, tab, onOpenStock }: {
   items: DragonTigerStockItem[]
   tab: _DtTabKey
   onOpenStock: (s: string) => void
@@ -1424,7 +1429,7 @@ export function DragonTigerCard({ date, onOpenStock }: {
               {tab === 'hot_money' ? (
                 <_DtSeatList seats={seats} onOpenStock={onOpenStock} />
               ) : (
-                <_DtStockTable
+                <DtStockTable
                   key={tab}
                   items={_dtSorted(tab === 'org' ? orgItems : allItems, tab === 'org' ? 'org_net_value' : 'net_value')}
                   tab={tab}

@@ -112,12 +112,14 @@ export function useQuoteStream(
     let failCount = 0
     let toastFired = false
     const revisions = createRevisionTracker()
+    const strategyThrottler = strategyThrottlerRef.current
+    const enrichedThrottler = enrichedThrottlerRef.current
     const refetchType = () => document.visibilityState === 'hidden' ? 'none' as const : 'active' as const
     let pendingStrategySummary = false
     const refreshStrategies = (includeSummary = true) => {
       // 行情和监控事件可能同轮到达；监控事件在节流窗口内仍要刷新摘要。
       pendingStrategySummary ||= includeSummary
-      strategyThrottlerRef.current.fire(() => {
+      strategyThrottler.fire(() => {
         const refreshSummary = pendingStrategySummary
         pendingStrategySummary = false
         if (!refreshSummary && !enabledRef.current) return
@@ -142,7 +144,7 @@ export function useQuoteStream(
         })
       }
       if (prefixes.includes('watchlist-enriched')) {
-        enrichedThrottlerRef.current.fire(() => {
+        enrichedThrottler.fire(() => {
           qc.invalidateQueries({
             refetchType: refetchType(),
             predicate: query =>
@@ -305,8 +307,8 @@ export function useQuoteStream(
 
     return () => {
       clearTimeout(retryRef.current)
-      enrichedThrottlerRef.current.cancel()
-      strategyThrottlerRef.current.cancel()
+      enrichedThrottler.cancel()
+      strategyThrottler.cancel()
       document.removeEventListener('visibilitychange', onVisibility)
       if (esRef.current) {
         esRef.current.close()

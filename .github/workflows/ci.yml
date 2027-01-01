@@ -100,6 +100,9 @@ jobs:
       - name: 安装依赖
         run: pnpm install --frozen-lockfile
 
+      - name: 前端正确性检查
+        run: pnpm lint --quiet
+
       - name: 前端测试
         run: pnpm exec vitest run
 
