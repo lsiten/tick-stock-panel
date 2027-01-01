@@ -139,7 +139,10 @@ async def test_archived_delivery_exception_is_contained_and_sanitized(tmp_path, 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("contents", [b"{broken", b"[]", b'{"symbols": "600309.SH"}'])
+@pytest.mark.parametrize("contents", [
+    b"{broken", b"[]", b'{"symbols": "600309.SH"}', b"{}", b'{"unknown": true}',
+    b'{"sent_at": null}', b'{"sent_at": "malformed"}', b'{"symbols": [], "pending": []}',
+])
 async def test_damaged_receipt_is_not_retried_or_overwritten(tmp_path, monkeypatch, contents):
     repo, store, forecast = sample_repo(tmp_path), ForecastStore(tmp_path), sample_forecast()
     save_forecast(store, forecast)
@@ -222,6 +225,31 @@ async def test_initial_send_stops_when_generation_crosses_delivery_window(
     assert result["state"] == "partial"
     assert result["message"] == "已保存 1 条预测 · 飞书未发送，预测当日 09:15 已截止"
     assert calls == []
+    assert store.forecast(DAY) == forecast
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("crossed_to", [clock(hour=9, minute=15), clock(DAY + timedelta(days=1))])
+async def test_first_batch_rechecks_deadline_after_rendering_message(tmp_path, monkeypatch, crossed_to):
+    repo, store, forecast = sample_repo(tmp_path), ForecastStore(tmp_path), sample_forecast()
+    save_forecast(store, forecast)
+    now = clock(hour=9, minute=14)
+    monkeypatch.setattr(jobs, "cn_now", lambda: now)
+    ready_destination(monkeypatch)
+
+    def render(*_):
+        nonlocal now
+        now = crossed_to
+        return "合成通知"
+
+    async def reject_send(*_args, **_kwargs):
+        pytest.fail("must recheck the time after composing, before sending the first batch")
+
+    monkeypatch.setattr(jobs, "_delivery_message", render)
+    state = SimpleNamespace(assistant_channel_runtime=SimpleNamespace(feishu_send=reject_send))
+    result = await jobs.run_forecast(repo, state)
+    assert result["state"] == "partial"
+    assert str(jobs.FeishuDelivery.CUTOFF) in result["message"]
     assert store.forecast(DAY) == forecast
 
 
@@ -323,6 +351,28 @@ async def test_disabled_notifications_keep_saved_forecast_flow_unchanged(tmp_pat
     assert result["state"] == "completed"
     assert result["message"] == "已保存 1 条预测"
     assert store.forecast(DAY) == forecast
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("contents", ["{}", '{"pending": ["600309.SH"]}', "{"])
+async def test_ambiguous_legacy_receipt_is_not_success_or_a_reason_to_resend(
+    tmp_path, monkeypatch, contents,
+):
+    repo, store, forecast = sample_repo(tmp_path), ForecastStore(tmp_path), sample_forecast()
+    save_forecast(store, forecast)
+    store.legacy.mkdir(parents=True)
+    path = store.legacy / f"{DAY}.feishu.json"
+    path.write_text(contents)
+    monkeypatch.setattr(jobs, "cn_now", lambda: clock())
+
+    async def reject_send(*_args, **_kwargs):
+        pytest.fail("never retry an unknown legacy receipt")
+
+    monkeypatch.setattr(jobs, "send_feishu", reject_send)
+    result = await jobs.run_forecast(repo, None)
+    assert result["state"] == "partial"
+    assert path.read_text() == contents
+    assert not (store.root / path.name).exists()
 
 
 @pytest.mark.asyncio

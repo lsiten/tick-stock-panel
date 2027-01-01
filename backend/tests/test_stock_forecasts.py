@@ -242,11 +242,11 @@ async def test_feishu_sends_each_stocks_plan_and_gates_close_probabilities(
     record = DailyForecast(date=DAY, created_at=clock(DAY, 8), data_through=PREVIOUS,
                            stocks={SYMBOL: first, OTHER: second})
     state = SimpleNamespace(assistant_channel_runtime=adapter)
+    monkeypatch.setattr(jobs, "cn_now", lambda: clock(DAY, 8))
 
     assert await jobs.send_feishu(repo, store, record, state) == "飞书发送失败"
     store.write(f"{DAY}.forecast.json", record.model_dump_json())
     store.save_settings(ForecastSettings(enabled=True, symbols=[SYMBOL, OTHER], notify_feishu=True))
-    monkeypatch.setattr(jobs, "cn_now", lambda: clock(DAY, 8))
     retried = await jobs.run_forecast(repo, state, manual=True)
     assert retried and retried["message"] == "已保留原预测 · 飞书已发送"
     await jobs.send_feishu(repo, store, record, state)

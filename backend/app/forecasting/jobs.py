@@ -79,14 +79,30 @@ def _delivery_run_state(delivery: FeishuDelivery) -> str:
 
 
 def _read_receipt(path: Path) -> dict:
-    data = json.loads(path.read_bytes()) if path.exists() else {}
+    try:
+        data = json.loads(path.read_bytes())
+    except FileNotFoundError:
+        return {}
     if not isinstance(data, dict):
         raise ValueError("invalid forecast delivery receipt")
     for field in ("symbols", "pending"):
         values = data.get(field, [])
-        if not isinstance(values, list) or any(not isinstance(value, str) for value in values):
+        if not isinstance(values, list) or any(not isinstance(v, str) or not v.strip() for v in values):
             raise ValueError("invalid forecast delivery receipt")
+    if "sent_at" in data:
+        if not isinstance(data["sent_at"], str):
+            raise ValueError("invalid forecast acknowledgement")
+        datetime.fromisoformat(data["sent_at"])
+    elif not data.get("pending") and not data.get("symbols"):
+        raise ValueError("unrecognized forecast delivery receipt")
     return data
+
+
+def _legacy_sent(path: Path) -> bool:
+    receipt = _read_receipt(path)
+    if receipt and ("sent_at" not in receipt or receipt.get("pending")):
+        raise ValueError("unconfirmed legacy delivery receipt")
+    return bool(receipt)
 
 
 def feishu_destination(store: ForecastStore, state: State | None) -> tuple[FeishuState, str | None]:
@@ -133,7 +149,7 @@ async def _send_feishu(
     receipt = f"{forecast.date}.feishu.json"
     receipt_path = store.root / receipt
     receipt_data = _read_receipt(receipt_path)
-    if ("sent_at" in receipt_data and "symbols" not in receipt_data) or (store.legacy / receipt).exists():
+    if ("sent_at" in receipt_data and "symbols" not in receipt_data) or _legacy_sent(store.legacy / receipt):
         return FeishuDelivery.SENT
     sent = set(receipt_data.get("symbols", ()))
     unsent = forecast.stocks.keys() - sent
@@ -159,14 +175,15 @@ async def _send_feishu(
     # advances to any newly archived symbols before attempting their delivery.
     store.write(receipt, json.dumps({"symbols": sorted(sent), "pending": sorted(pending)}))
     for batch in (pending, supplement) if supplement else (pending,):
-        if batch is supplement and not _delivery_window_open(forecast, cn_now()):
-            return FeishuDelivery.PARTIAL
         symbols = sorted(batch)
         key = hashlib.sha256(
             f"forecast:{app_id}:{target}:{forecast.date}:{','.join(symbols)}".encode()
         ).hexdigest()[:48]
         try:
-            await adapter.feishu_send(target, _delivery_message(repo, forecast, symbols), dedup_key=key)
+            body = _delivery_message(repo, forecast, symbols)
+            if not _delivery_window_open(forecast, cn_now()):
+                return FeishuDelivery.PARTIAL if sent else FeishuDelivery.CUTOFF
+            await adapter.feishu_send(target, body, dedup_key=key)
         except (RuntimeError, OSError, ValueError, httpx.HTTPError) as exc:
             logger.warning("forecast delivery failed: %s", type(exc).__name__)
             return FeishuDelivery.PARTIAL if sent else FeishuDelivery.FAILED
@@ -236,7 +253,7 @@ async def _execute_forecast(
             try:
                 receipt = store.root / f"{existing.date}.feishu.json"
                 delivery_state = _read_receipt(receipt)
-                if (store.legacy / receipt.name).exists():
+                if _legacy_sent(store.legacy / receipt.name):
                     delivery = FeishuDelivery.SENT
                 elif not delivery_state or "pending" in delivery_state or (
                     "symbols" in delivery_state
