@@ -14,11 +14,12 @@ from pathlib import Path
 from time import monotonic
 
 from pydantic import ValidationError
+from tivelo_contracts.errors import TiveloError
 from tivelo_data.legacy.daily_validation import CLOSE_CUTOFF
 
 from app import secrets_store
 from app.market_time import cn_now
-from app.services import alert_store, daily_health, preferences, webhook_adapter
+from app.services import alert_store, daily_health, preferences, trading_day, webhook_adapter
 from app.services.fs_utils import atomic_write_text
 from app.services.holding_market import annual_evidence, closing_market, live_quotes, load_window
 from app.strategy import lots
@@ -70,9 +71,19 @@ def bases(root: Path) -> dict[str, Leg]:
     return result
 
 
+def _announced_holidays() -> frozenset[date]:
+    """本机交易所公告的工作日休市日；日历包缺失或损坏时不推断任何休市日。"""
+    try:
+        return trading_day.announced_weekday_closures()
+    except (ImportError, TiveloError):
+        return frozenset()
+
+
 def _check_basis(plan: Plan, available: dict[str, Leg], day: date) -> None:
     if plan.baseline_date > day:
         raise ValueError("基准日期不能晚于评估日")
+    # 休市集合来自本机公告且按年缓存；未覆盖的年份不在集合内，不能据此误判休市。
+    holidays = _announced_holidays()
     for p in plan.positions:
         base = available.get(p.symbol)
         if not base or (base.qty, base.cost_price, base.buy_date) != (
@@ -83,8 +94,14 @@ def _check_basis(plan: Plan, available: dict[str, Leg], day: date) -> None:
             raise ValueError("原持仓批次已变化，分析暂停，请重新核对批次和成交记录")
         if p.buy_date and p.buy_date > plan.baseline_date:
             raise ValueError("基准日不能早于原持仓的买入日期")
-        if any(t.day > day or t.day.weekday() >= 5 for t in p.fills):
-            raise ValueError("成交日期不能在未来或周末")
+        for fill in p.fills:
+            if fill.day > day or fill.day.weekday() >= 5:
+                raise ValueError("成交日期不能在未来或周末")
+            if fill.day in holidays:
+                raise ValueError(
+                    f"成交日期 {fill.day:%Y-%m-%d} 是交易所已公告的休市日，"
+                    "休市日不能登记成交，请核对实际成交日期"
+                )
 
 
 def _write(path: Path, payload: dict) -> None:
