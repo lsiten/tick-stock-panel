@@ -236,10 +236,10 @@ def test_duplicate_prev_close_extra_dedupes_or_neutralizes_conflict():
         {"symbol": B, "prev_close": 10.0},
     ])
     prices, _, _ = live_quotes(plan, daily, conflict, pl.DataFrame(), NOW, False)
-    # 冲突的附加参考价不任选一条，也不影响 B；A 保留现价用于风险预警，但 prev_close 与
-    # VWAP 均不可核验（接回条件因此关闭），B 的参考价与 VWAP 不受牵连。
+    # 昨收冲突独立标记，成交额与手数仍然可以用于计算均价。
     assert A in prices and prices[A].price == 9.8
-    assert prices[A].prev_close is None and prices[A].vwap is None
+    assert prices[A].prev_close is None and prices[A].reference_conflict
+    assert prices[A].vwap == pytest.approx(9.8)
     assert prices[B].prev_close == 10.0 and prices[B].vwap == 10.0
 
 
@@ -317,7 +317,8 @@ def test_prev_close_conflict_blocks_buyback_but_keeps_risk_warning():
     bad_prices, _, _ = live_quotes(
         swing_plan(), pl.DataFrame([rebound]), conflict, pl.DataFrame(), NOW, False
     )
-    assert bad_prices[A].price == 10.27 and bad_prices[A].vwap is None
+    assert bad_prices[A].price == 10.27 and bad_prices[A].reference_conflict
+    assert bad_prices[A].vwap == 10.20
     blocked = decide(swing_plan(), bad_prices, market_ok=True)[0]
     assert blocked["action"] != "restore" and blocked["suggested"] == 0
 
@@ -328,6 +329,53 @@ def test_prev_close_conflict_blocks_buyback_but_keeps_risk_warning():
     )
     warned = decide(swing_plan(), warn_prices, market_ok=True)[0]
     assert warned["action"] in {"warning", "reduce", "risk"} and warned["suggested"] == 0
+
+
+def test_inline_and_extra_previous_close_must_agree_and_missing_etfs_are_not_a_crash():
+    plan = make_plan(A, B, etfs=[ETF])
+    frame = pl.DataFrame([tick(A, 9.4), tick(B, 10.0)])
+    extra = pl.DataFrame([
+        {"symbol": A, "prev_close": 11.0}, {"symbol": B, "prev_close": 10.0},
+    ])
+    prices, ok, _ = live_quotes(plan, frame, extra, None, NOW, False)
+    assert prices[A].reference_conflict and prices[A].prev_close is None
+    assert not prices[B].reference_conflict and prices[B].prev_close == 10.0
+    assert prices[A].price == 9.4 and ok is None
+
+
+@pytest.mark.parametrize("final", [False, True])
+def test_quote_day_must_match_its_timestamp_for_held_stock_and_etf(final):
+    at = NOW.replace(hour=15, minute=30) if final else NOW
+    old = DAY - timedelta(days=3)
+    rows = [tick(A, 9.5, stamp=at, day=old), tick(B, 10.0, stamp=at)]
+    sector = [tick(ETF, 8.0, stamp=at, day=old)]
+    prices, ok, _ = live_quotes(
+        make_plan(A, B, etfs=[ETF]), pl.DataFrame(rows), None, pl.DataFrame(sector), at, final,
+    )
+    assert set(prices) == {B}
+    assert ok is None
+
+
+@pytest.mark.parametrize("style,previous", [("swing", 10.2), ("close", 10.0)])
+def test_conflicting_previous_close_blocks_trend_reentry_at_the_close(style, previous):
+    at = NOW.replace(hour=15, minute=30)
+    leg = Leg(
+        symbol=A, qty=1200, cost_price=12, step=300, style=style,
+        fills=[dict(day=DAY - timedelta(days=5), side="sell", qty=500, price=10.5)],
+    )
+    plan = make_plan(A).model_copy(update={"positions": (leg,), "baseline_value": 7000})
+    frame = pl.DataFrame([tick(A, 10.4, stamp=at, prev_close=None)])
+
+    def assess_close(refs):
+        extra = pl.DataFrame([{"symbol": A, "prev_close": p} for p in refs])
+        quotes, _, _ = live_quotes(plan, frame, extra, pl.DataFrame(), at, True)
+        return assess(
+            plan, quotes, {A: history(previous)}, day=DAY, final=True, market_ok=True, state={},
+        )["rows"][0]
+
+    assert assess_close([previous])["action"] == "restore"
+    blocked = assess_close([previous, 11.0])
+    assert blocked["suggested"] == 0 and "昨收" in blocked["reason"]
 
 
 def test_conflicting_etf_quotes_make_sector_gate_unknown_in_both_orders():

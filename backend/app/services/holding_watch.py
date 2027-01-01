@@ -332,6 +332,7 @@ class HoldingWatch:
         source = window.source if settled else preferences.get_realtime_data_provider()
         result.update(source=source, market=market)
         missing = [x["symbol"] for x in result["rows"] if x["action"] == "unavailable"]
+        conflicts = [symbol for symbol, q in quotes.items() if q.reference_conflict]
         if missing:
             tag = "missing_close" if final else "missing"
             if tag not in state["sent"] and now.time() >= time(9, 35):
@@ -343,6 +344,15 @@ class HoldingWatch:
                         key=tag,
                         severity="warn",
                         message=f"{prefix}，{'、'.join(missing)} 暂无可靠判断",
+                    )
+                )
+        elif final and conflicts:
+            if "await_reference" not in state["sent"]:
+                state["sent"].append("await_reference")
+                events.append(
+                    dict(
+                        symbol="", key="await_reference", severity="warn",
+                        message=f"{'、'.join(conflicts)} 昨收参考价冲突，暂缓接回，等待日线复核",
                     )
                 )
         elif final and market_ok is None and any(x["sold"] for x in result["rows"]):

@@ -943,7 +943,8 @@ def _market_bars(*, weak=False, count=1000, auction=False):
     )
 
 
-def test_daily_confirmation_can_restore_after_missing_closing_breadth(workspace, monkeypatch):
+@pytest.mark.parametrize("conflict", [False, True])
+def test_daily_confirmation_can_restore_after_missing_closing_breadth(workspace, monkeypatch, conflict):
     from app.services.holding_market import Window
 
     t = workspace.now.replace(hour=15, minute=30)
@@ -956,10 +957,19 @@ def test_daily_confirmation_can_restore_after_missing_closing_breadth(workspace,
     w = workspace.watch
     p = plan(leg(fills=[trade()]), baseline_value=7000, wecom=True)
     w.save(p, "")
-    # A valid stock close, but the rest of the market has not finalized yet.
-    w.offer(pl.DataFrame([snapshot(t, price=10.3)]), None, pl.DataFrame(), final=True)
+    rows, extra = [snapshot(t, price=10.3)], None
+    if conflict:
+        rows.extend(snapshot(t, f"{601000 + i}.SH", 10.0) for i in range(1000))
+        extra = pl.DataFrame([dict(symbol=r["symbol"], prev_close=10.0) for r in rows] + [
+            dict(symbol=A, prev_close=10.2),
+        ])
+    w.offer(pl.DataFrame(rows), extra, pl.DataFrame(), final=True)
     assert not any(x["type"] == "restore" for x in workspace.pushed)
-    assert w.status()["report"]["market_ok"] is None
+    if conflict:
+        assert w.status()["report"]["market_ok"] is True
+        assert [x["type"] for x in workspace.pushed] == ["await_reference"]
+    else:
+        assert w.status()["report"]["market_ok"] is None
     t = t.replace(minute=40)
     restarted = workspace.build()
     restarted.offer(settled=True)

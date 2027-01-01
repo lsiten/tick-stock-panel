@@ -71,6 +71,7 @@ def _fresh(row: dict, now: datetime, final: bool) -> Quote | None:
     if (
         not at
         or at.date() != now.date()
+        or ("date" in row and str(row["date"])[:10] != now.date().isoformat())
         or at > now + timedelta(seconds=5)
         or row.get("prepared_daily")
         or now.weekday() >= 5
@@ -101,13 +102,21 @@ def _reference_prev_close(
     """
     if (
         extra is None
+        or extra.is_empty()
         or "symbol" not in extra.columns
         or "prev_close" not in extra.columns
-        or "prev_close" in daily.columns
     ):
         return daily, frozenset()
+    references = extra.select("symbol", "prev_close")
+    if "prev_close" in daily.columns:
+        references = pl.concat(
+            [references, daily.select("symbol", "prev_close")], how="vertical_relaxed",
+        )
+        daily = daily.drop("prev_close")
     grouped = (
-        extra.select("symbol", "prev_close")
+        references.select(
+            pl.col("symbol").cast(pl.String), pl.col("prev_close").cast(pl.Float64, strict=False),
+        )
         .filter(pl.col("symbol").is_not_null())
         .group_by("symbol")
         .agg(
@@ -130,17 +139,21 @@ def _reference_prev_close(
     return daily.join(refs, on="symbol", how="left", validate="m:1"), conflicts
 
 
-def _resolve_tick(ticks: list[tuple[datetime, Quote]]) -> Quote | None:
-    """Latest tick independent of frame order; reject conflicting data at that instant."""
-    if not ticks:
-        return None
-    latest = max(at for at, _ in ticks)
-    current = [q for at, q in ticks if at == latest]
-    # Same timestamp must agree on every traded/reference field. Otherwise input order
-    # would decide price, VWAP or volume and could flip a reduction/repurchase suggestion.
-    if len(set(current)) > 1:
-        return None
-    return current[0]
+def _latest_quotes(
+    frame: pl.DataFrame, symbols: list[str], now: datetime, final: bool,
+) -> dict[str, Quote]:
+    """Reject conflicts at the latest timestamp regardless of row order."""
+    ticks: dict[str, list[Quote]] = {}
+    for row in frame.filter(pl.col("symbol").is_in(symbols)).iter_rows(named=True):
+        if (q := _fresh(row, now, final)) is not None:
+            ticks.setdefault(row["symbol"], []).append(q)
+    prices = {}
+    for symbol, items in ticks.items():
+        latest = max(q.at for q in items)
+        current = {q for q in items if q.at == latest}
+        if len(current) == 1:
+            prices[symbol] = current.pop()
+    return prices
 
 
 def _breadth_sample(daily: pl.DataFrame, now: datetime, final: bool) -> pl.DataFrame:
@@ -194,7 +207,7 @@ def live_quotes(
     plan: Plan,
     daily: pl.DataFrame,
     extra: pl.DataFrame | None,
-    etf: pl.DataFrame,
+    etf: pl.DataFrame | None,
     now: datetime,
     final: bool,
 ) -> tuple[dict[str, Quote], bool | None, str]:
@@ -203,24 +216,10 @@ def live_quotes(
         return {}, None, "缺少当日行情"
     symbols = [p.symbol for p in plan.positions]
     daily, ref_conflicts = _reference_prev_close(daily, extra)
-
-    ticks: dict[str, list[tuple[datetime, Quote]]] = {}
-    for row in daily.filter(pl.col("symbol").is_in(symbols)).iter_rows(named=True):
-        q = _fresh(row, now, final)
-        if q is not None:
-            ticks.setdefault(row["symbol"], []).append((q.at, q))
-    prices = {}
-    for symbol, symbol_ticks in ticks.items():
-        q = _resolve_tick(symbol_ticks)
-        if q is None:
-            logger.info("同一时间戳行情相互冲突，暂不判断 %s", symbol)
-            continue
-        if symbol in ref_conflicts:
-            # 昨收参考自相矛盾：保留现价以维持个股减仓预警，但清空 prev_close 与由成交额
-            # 推算的 VWAP，使依赖均价/价差的接回条件按“无法核验”处理（减仓不依赖 VWAP）。
-            logger.info("昨收参考存在冲突，暂停 %s 的接回判断", symbol)
-            q = replace(q, prev_close=None, vwap=None)
-        prices[symbol] = q
+    prices = _latest_quotes(daily, symbols, now, final)
+    for symbol in prices.keys() & ref_conflicts:
+        # A conflicting reference invalidates re-entry, not independent price or volume.
+        prices[symbol] = replace(prices[symbol], reference_conflict=True)
 
     try:
         sample = _breadth_sample(daily, now, final)
@@ -229,15 +228,9 @@ def live_quotes(
         sample = pl.DataFrame()
 
     observed: dict[str, float] = {}
-    if plan.sector_etfs and "symbol" in etf.columns:
-        etf_ticks: dict[str, list[tuple[datetime, Quote]]] = {}
-        for row in etf.filter(pl.col("symbol").is_in(plan.sector_etfs)).iter_rows(named=True):
-            q = _fresh(row, now, final)
-            if q is not None and q.prev_close:
-                etf_ticks.setdefault(row["symbol"], []).append((q.at, q))
-        for symbol, symbol_ticks in etf_ticks.items():
-            q = _resolve_tick(symbol_ticks)
-            if q is not None and q.prev_close:
+    if plan.sector_etfs and etf is not None and "symbol" in etf.columns:
+        for symbol, q in _latest_quotes(etf, list(plan.sector_etfs), now, final).items():
+            if q.prev_close:
                 observed[symbol] = q.price / q.prev_close - 1
 
     ok, label = _market_check(plan, sample, observed)

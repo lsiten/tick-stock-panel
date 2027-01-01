@@ -134,6 +134,7 @@ class Quote:
     vwap: float | None
     prev_close: float | None
     volume: float
+    reference_conflict: bool = False
 
 
 @dataclass(frozen=True)
@@ -467,6 +468,7 @@ def assess(
                 reentries[symbol].pop("since", None)
                 reentries[symbol].pop("last", None)
             continue
+        entry_block = buy_block or ("昨收参考价冲突" if q.reference_conflict else None)
         row.update(
             _decision(
                 leg,
@@ -476,7 +478,7 @@ def assess(
                 state["trace"].setdefault(symbol, {}),
                 final=final,
                 fee=fee,
-                buy_block=buy_block,
+                buy_block=entry_block,
                 cash=available,
             )
         )
@@ -494,7 +496,7 @@ def assess(
             if active and row["action"] in ("hold", "near", "watch"):
                 emit(symbol, "restore_expired", "盘中接回机会已结束，下一交易日重新确认")
         elif row["action"] == "restore" or symbol in reentries:
-            transition = _track_reentry(row, q, reentries.setdefault(symbol, {}), buy_block)
+            transition = _track_reentry(row, q, reentries.setdefault(symbol, {}), entry_block)
         kind = row["action"]
         if kind == "restore":
             available -= row["suggested"] * q.price * (1 + fee)
