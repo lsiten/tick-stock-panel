@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from math import isfinite
@@ -89,6 +89,107 @@ def _fresh(row: dict, now: datetime, final: bool) -> Quote | None:
     return _quote(row, at)
 
 
+def _reference_prev_close(
+    daily: pl.DataFrame, extra: pl.DataFrame | None
+) -> tuple[pl.DataFrame, frozenset[str]]:
+    """Attach the external prev_close map without duplicate rows failing the join.
+
+    Identical repeated references are deduplicated; disagreeing references become null
+    for that symbol and are reported as conflicts instead of letting the join raise or
+    silently picking the last row. The reference side is unique (m:1); the live frame may
+    repeat a symbol across ticks.
+    """
+    if (
+        extra is None
+        or "symbol" not in extra.columns
+        or "prev_close" not in extra.columns
+        or "prev_close" in daily.columns
+    ):
+        return daily, frozenset()
+    grouped = (
+        extra.select("symbol", "prev_close")
+        .filter(pl.col("symbol").is_not_null())
+        .group_by("symbol")
+        .agg(
+            pl.col("prev_close").drop_nulls().n_unique().alias("kinds"),
+            pl.col("prev_close").drop_nulls().first().alias("prev_close"),
+        )
+    )
+    conflicts = frozenset(
+        grouped.filter(pl.col("kinds") > 1)["symbol"].cast(pl.String).to_list()
+    )
+    refs = (
+        grouped.with_columns(
+            pl.when(pl.col("kinds") <= 1)
+            .then(pl.col("prev_close"))
+            .otherwise(None)
+            .alias("prev_close")
+        )
+        .select("symbol", "prev_close")
+    )
+    return daily.join(refs, on="symbol", how="left", validate="m:1"), conflicts
+
+
+def _resolve_tick(ticks: list[tuple[datetime, Quote]]) -> Quote | None:
+    """Latest tick independent of frame order; reject conflicting data at that instant."""
+    if not ticks:
+        return None
+    latest = max(at for at, _ in ticks)
+    current = [q for at, q in ticks if at == latest]
+    # Same timestamp must agree on every traded/reference field. Otherwise input order
+    # would decide price, VWAP or volume and could flip a reduction/repurchase suggestion.
+    if len(set(current)) > 1:
+        return None
+    return current[0]
+
+
+def _breadth_sample(daily: pl.DataFrame, now: datetime, final: bool) -> pl.DataFrame:
+    """Count only real same-session prints with valid volume and comparable prices."""
+    if daily.height < 1000 or "prev_close" not in daily.columns:
+        return pl.DataFrame()
+    earliest = (
+        datetime.combine(now.date(), CLOSE_CUTOFF, CN_TZ)
+        if final
+        else max(
+            now - timedelta(seconds=120),
+            datetime.combine(now.date(), time(13) if now.hour >= 13 else time(9, 30), CN_TZ),
+        )
+    )
+    mask = (
+        pl.col("quote_ts").is_between(
+            earliest.timestamp() * 1000, now.timestamp() * 1000 + 5000
+        )
+        & pl.col("prev_close").is_finite()
+        & (pl.col("prev_close") > 0)
+        & pl.col("close").is_finite()
+        & (pl.col("close") > 0)
+        & (pl.col("symbol").str.ends_with(".SH") | pl.col("symbol").str.ends_with(".SZ"))
+    )
+    if "date" in daily.columns:
+        mask &= (
+            pl.col("date").cast(pl.String, strict=False).str.slice(0, 10)
+            == now.date().isoformat()
+        )
+    if "prepared_daily" in daily.columns:
+        prepared = pl.col("prepared_daily")
+        if daily.schema.get("prepared_daily") != pl.Boolean:
+            prepared = prepared.cast(pl.Boolean, strict=False)
+        mask &= ~prepared.fill_null(False)
+    if "volume" in daily.columns:
+        mask &= pl.col("volume").is_finite() & (pl.col("volume") > 0)
+    if {"low", "high"} <= set(daily.columns):
+        mask &= (
+            pl.col("low").is_finite()
+            & (pl.col("low") > 0)
+            & pl.col("high").is_finite()
+            & (pl.col("high") > 0)
+            & (pl.col("low") <= pl.col("high"))
+            & (pl.col("low") <= pl.col("close"))
+            & (pl.col("close") <= pl.col("high"))
+        )
+    return daily.filter(mask)
+
+
 def live_quotes(
     plan: Plan,
     daily: pl.DataFrame,
@@ -101,37 +202,44 @@ def live_quotes(
     if daily.is_empty() or not {"symbol", "close", "quote_ts"} <= set(daily.columns):
         return {}, None, "缺少当日行情"
     symbols = [p.symbol for p in plan.positions]
-    if extra is not None and "prev_close" in extra.columns and "prev_close" not in daily.columns:
-        daily = daily.join(
-            extra.select("symbol", "prev_close"), on="symbol", how="left", validate="1:1"
-        )
-    prices = {}
+    daily, ref_conflicts = _reference_prev_close(daily, extra)
+
+    ticks: dict[str, list[tuple[datetime, Quote]]] = {}
     for row in daily.filter(pl.col("symbol").is_in(symbols)).iter_rows(named=True):
-        if q := _fresh(row, now, final):
-            prices[row["symbol"]] = q
-    sample, observed = pl.DataFrame(), {}
-    if daily.height >= 1000 and "prev_close" in daily.columns:
-        earliest = (
-            datetime.combine(now.date(), CLOSE_CUTOFF, CN_TZ)
-            if final
-            else max(
-                now - timedelta(seconds=120),
-                datetime.combine(now.date(), time(13) if now.hour >= 13 else time(9, 30), CN_TZ),
-            )
-        )
-        sample = daily.filter(
-            pl.col("quote_ts").is_between(
-                earliest.timestamp() * 1000, now.timestamp() * 1000 + 5000
-            ),
-            pl.col("prev_close").is_finite() & (pl.col("prev_close") > 0),
-            pl.col("close").is_finite() & (pl.col("close") > 0),
-            pl.col("symbol").str.ends_with(".SH") | pl.col("symbol").str.ends_with(".SZ"),
-        )
+        q = _fresh(row, now, final)
+        if q is not None:
+            ticks.setdefault(row["symbol"], []).append((q.at, q))
+    prices = {}
+    for symbol, symbol_ticks in ticks.items():
+        q = _resolve_tick(symbol_ticks)
+        if q is None:
+            logger.info("同一时间戳行情相互冲突，暂不判断 %s", symbol)
+            continue
+        if symbol in ref_conflicts:
+            # 昨收参考自相矛盾：保留现价以维持个股减仓预警，但清空 prev_close 与由成交额
+            # 推算的 VWAP，使依赖均价/价差的接回条件按“无法核验”处理（减仓不依赖 VWAP）。
+            logger.info("昨收参考存在冲突，暂停 %s 的接回判断", symbol)
+            q = replace(q, prev_close=None, vwap=None)
+        prices[symbol] = q
+
+    try:
+        sample = _breadth_sample(daily, now, final)
+    except Exception as exc:  # noqa: BLE001 — breadth must not discard verified held quotes
+        logger.info("盘中市场样本无法核实 (%s)", type(exc).__name__)
+        sample = pl.DataFrame()
+
+    observed: dict[str, float] = {}
     if plan.sector_etfs and "symbol" in etf.columns:
+        etf_ticks: dict[str, list[tuple[datetime, Quote]]] = {}
         for row in etf.filter(pl.col("symbol").is_in(plan.sector_etfs)).iter_rows(named=True):
             q = _fresh(row, now, final)
-            if q and q.prev_close:
-                observed[row["symbol"]] = q.price / q.prev_close - 1
+            if q is not None and q.prev_close:
+                etf_ticks.setdefault(row["symbol"], []).append((q.at, q))
+        for symbol, symbol_ticks in etf_ticks.items():
+            q = _resolve_tick(symbol_ticks)
+            if q is not None and q.prev_close:
+                observed[symbol] = q.price / q.prev_close - 1
+
     ok, label = _market_check(plan, sample, observed)
     return prices, ok, label
 
