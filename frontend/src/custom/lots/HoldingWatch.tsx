@@ -22,15 +22,37 @@ const feedWarnings: Partial<Record<keyof typeof feedLabels, string>> = {
   partial: '仅显示已核验的个股信息，组合测算和接回建议暂缓。',
 }
 
-function useQuoteExpiry(updatedAt: number, validFor?: number | null) {
-  const deadline = validFor == null ? null : updatedAt + validFor
-  const [expiredAt, setExpiredAt] = useState<number>()
+function useHoldingSnapshot(status: HoldingStatus | undefined, updatedAt: number) {
+  const report = status?.report
+  const feed = !status?.realtime ? 'disabled' : status.feed?.state ?? 'waiting'
+  const [checkedAt, setCheckedAt] = useState(0)
+  const now = Math.max(checkedAt, Date.now())
+  const deadlines = !report || report.final || (feed !== 'live' && feed !== 'partial') ? []
+    : report.rows.map(row => updatedAt + (row.valid_for_ms ?? status?.feed?.valid_for_ms ?? 0))
+  const next = Math.min(...deadlines.filter(end => end > now))
   useEffect(() => {
-    if (deadline == null) return
-    const timer = window.setTimeout(() => setExpiredAt(deadline), Math.max(0, deadline - Date.now()))
+    if (!Number.isFinite(next)) return
+    const timer = window.setTimeout(() => setCheckedAt(next), Math.max(0, next - Date.now()))
     return () => window.clearTimeout(timer)
-  }, [deadline])
-  return deadline != null && (deadline === expiredAt || Date.now() >= deadline)
+  }, [next])
+
+  if (!report || !deadlines.length || deadlines.every(end => end > now)) return { feed, report } as const
+  if (!Number.isFinite(next)) return { feed: 'stale', report: null } as const
+  const rows = report.rows.map((row, i) => {
+    if (deadlines[i] <= now) return {
+      symbol: row.symbol, shares: row.shares, sold: row.sold, avg_sale: row.avg_sale,
+      price: null, at: null, vwap: null, action: 'unavailable' as const,
+      suggested: 0, reason: '暂无有效报价，等待更新',
+    }
+    if (row.action === 'restore') return {
+      ...row, action: 'hold' as const, suggested: 0, reason: '组合报价不齐，暂缓接回',
+    }
+    return row
+  })
+  return {
+    feed: 'partial',
+    report: { ...report, rows, value: null, gap: null, drawdown: null, risk_stage: null, market_ok: null },
+  } as const
 }
 
 export function HoldingWatch({ names }: { names: Names }) {
@@ -53,16 +75,16 @@ export function HoldingWatch({ names }: { names: Names }) {
     onSuccess: apply,
   })
   const s = status.data
-  const expired = useQuoteExpiry(status.dataUpdatedAt, s?.feed?.valid_for_ms)
+  const snapshot = useHoldingSnapshot(s, status.dataUpdatedAt)
   if (!s) return status.isError
     ? <ErrorNotice error="持仓分析暂不可用，原始批次仍可使用。"><Button onClick={() => status.refetch()}>重试</Button></ErrorNotice>
     : <LoadingLines label="正在读取持仓分析" />
   const plan = s.plan
   const current = preview.variables?.revision === s.revision ? preview.data : null
-  const feed = !s.realtime ? 'disabled' : expired ? 'stale' : s.feed?.state ?? 'waiting'
+  const feed = snapshot.feed
   const failed = status.isError || !!s.issue
   const active = plan?.enabled && !failed && (feed === 'live' || feed === 'partial')
-  const report = current ?? (s.report?.final || active ? s.report : null)
+  const report = current ?? (snapshot.report?.final || active ? snapshot.report : null)
   const label = !plan ? '未设置' : !plan.enabled ? '已暂停' : failed ? '待检查' : feedLabels[feed]
   const warning = plan?.enabled && !failed && feedWarnings[feed]
   return <section className="min-w-0 space-y-3 rounded-card border border-border bg-surface p-4" aria-label="组合监控">

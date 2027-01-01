@@ -55,21 +55,22 @@ def holding_status(status: dict, feed: dict, now: datetime) -> dict:
     remaining = [_valid_for(row, now, *bounds) for row in rows]
     if not any(remaining):
         return view("stale", None)
-    if all(remaining):
-        return view("live", report, min(remaining))
-
     # Expiry of one leg invalidates portfolio metrics and all re-entry suggestions,
     # but does not invalidate another leg's independently verified downside risk.
+    complete = all(remaining)
     visible = []
     for row, ttl in zip(rows, remaining, strict=True):
         if not ttl:
             row = {
-                **row, "at": None, "price": None, "vwap": None, "action": "unavailable",
+                **{key: row.get(key) for key in ("symbol", "shares", "sold", "avg_sale")},
+                "at": None, "price": None, "vwap": None, "action": "unavailable",
                 "suggested": 0, "reason": "暂无有效报价，等待更新",
             }
-        elif row.get("action") == "restore":
+        elif not complete and row.get("action") == "restore":
             row = {**row, "action": "hold", "suggested": 0, "reason": "组合报价不齐，暂缓接回"}
-        visible.append(row)
+        visible.append({**row, "valid_for_ms": ttl})
+    if complete:
+        return view("live", {**report, "rows": visible}, min(remaining))
     partial = {
         **report, "rows": visible, "value": None, "gap": None, "drawdown": None,
         "risk_stage": None, "market_ok": None,

@@ -30,6 +30,7 @@ export interface HoldingPlan {
 
 export interface HoldingDecision {
   symbol: string
+  valid_for_ms?: number
   shares: number
   sold: number
   avg_sale: number | null

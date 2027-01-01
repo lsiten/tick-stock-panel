@@ -100,3 +100,22 @@ def test_partial_feed_keeps_fresh_risk_but_blocks_restore_and_totals(status):
     assert report["rows"][1]["price"] is None
     assert report["value"] is report["drawdown"] is report["gap"] is report["risk_stage"] is None
     assert status.report["rows"][0]["suggested"] == 100
+
+
+def test_staggered_quotes_expose_independent_expiry_without_mutating_the_saved_report(status):
+    status.report["rows"].append({
+        **status.row, "symbol": "600002.SH", "at": "2026-12-31T09:58:30+08:00",
+        "support": 9.4, "watch_price": 9.44, "net_spread": 0.4,
+    })
+    result = status.read()
+    assert result["feed"]["valid_for_ms"] == 30_000
+    assert [row["valid_for_ms"] for row in result["report"]["rows"]] == [120_000, 30_000]
+    partial = status.read(status.now.replace(second=30))
+    assert partial["feed"]["state"] == "partial"
+    assert [row["valid_for_ms"] for row in partial["report"]["rows"]] == [90_000, 0]
+    expired = partial["report"]["rows"][1]
+    assert expired["shares"] == 200 and expired["sold"] == 100 and expired["suggested"] == 0
+    assert not {"support", "watch_price", "net_spread"}.intersection(expired)
+    assert status.read(status.now.replace(minute=2))["report"] is None
+    assert status.report["rows"][1]["net_spread"] == 0.4
+    assert all("valid_for_ms" not in row for row in status.report["rows"])

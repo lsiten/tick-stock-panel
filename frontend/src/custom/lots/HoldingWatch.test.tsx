@@ -180,3 +180,49 @@ it('keeps a verified close visible while the market is closed', async () => {
   expect(element.textContent).toContain('2026-07-31 收盘')
   expect(element.textContent).toContain('下个交易日观察位')
 })
+
+it('expires each quote separately while preserving fresh risk and blocking all buybacks', async () => {
+  vi.useFakeTimers()
+  const snapshot = {
+    ...status, feed: { state: 'live' as const, valid_for_ms: 3000 },
+    report: { ...live, rows: [
+      { ...live.rows[0], action: 'reduce' as const, reason: '甲风险提示', valid_for_ms: 3000 },
+      { ...live.rows[0], symbol: '600002.SH', action: 'reduce' as const, reason: '乙风险提示', valid_for_ms: 15000 },
+      { ...live.rows[0], symbol: '600003.SH', valid_for_ms: 12000 },
+    ] },
+  }
+  try {
+    const read = vi.spyOn(api, 'holdingStatus').mockResolvedValue(snapshot)
+    client.setDefaultOptions({ queries: { staleTime: Infinity, retry: false } })
+    client.setQueryData(['holding-watch'], snapshot)
+    await act(async () => root.render(<QueryClientProvider client={client}>
+      <HoldingWatch names={{}} />
+    </QueryClientProvider>))
+    expect(element.textContent).toContain('甲风险提示')
+    expect(element.textContent).toContain('乙风险提示')
+    expect(element.textContent).toContain('可考虑接回')
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000) })
+    expect(element.textContent).toContain('部分报价缺失')
+    expect(element.textContent).not.toContain('甲风险提示')
+    expect(element.textContent).toContain('乙风险提示')
+    expect(element.textContent).not.toContain('可考虑接回')
+    expect(element.querySelector('dd')?.textContent).toBe('—')
+    await act(async () => { await vi.advanceTimersByTimeAsync(9000) })
+    expect(element.textContent).toContain('乙风险提示')
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000) })
+    expect(element.textContent).toContain('报价已过期')
+    expect(element.textContent).not.toContain('乙风险提示')
+    expect(read).not.toHaveBeenCalled()
+    expect(snapshot.report.rows[0].reason).toBe('甲风险提示')
+    await act(async () => {
+      client.setQueryData(['holding-watch'], { ...snapshot, report: live })
+      await vi.advanceTimersByTimeAsync(1)
+    })
+    expect(element.textContent).toContain('可考虑接回')
+    expect(element.textContent).toContain('2,150.00')
+    await act(async () => { await vi.advanceTimersByTimeAsync(2999) })
+    expect(element.textContent).toContain('报价已过期')
+  } finally {
+    vi.useRealTimers()
+  }
+})
