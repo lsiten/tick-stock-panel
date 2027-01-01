@@ -849,6 +849,20 @@ def test_close_only_reclaim_needs_an_actual_prior_reduction():
     assert check(p, quotes, hist={A: history(10.1)}, final=True)["rows"][0]["action"] == "hold"
 
 
+@pytest.mark.parametrize("wecom", [False, True])
+def test_alert_history_failure_does_not_silence_live_delivery(workspace, monkeypatch, wecom):
+    def unwritable(*_):
+        raise OSError("history storage unavailable")
+
+    monkeypatch.setattr(workspace.service.alert_store, "append_many", unwritable)
+    workspace.watch.save(plan(wecom=wecom), "")
+    frame = pl.DataFrame([snapshot(workspace.now)])
+    workspace.watch.offer(frame, None, pl.DataFrame())
+    workspace.build().offer(frame, None, pl.DataFrame())
+    assert [event["type"] for event in workspace.pushed] == ["warning"]
+    assert len(workspace.calls) == int(wecom)
+
+
 def test_channel_failure_does_not_replay_an_event_after_restart(workspace, monkeypatch):
     def interrupted(*_):
         raise OSError("reply missing")

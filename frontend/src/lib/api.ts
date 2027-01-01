@@ -2863,7 +2863,7 @@ export interface MonitorExtFieldItem {
   hiddenIndices?: number[]
 }
 export interface StrategyAlertEvent {
-  source: 'strategy' | 'depth'
+  source: 'strategy' | 'depth' | 'holding'
   type: string
   strategy_id?: string
   symbol?: string

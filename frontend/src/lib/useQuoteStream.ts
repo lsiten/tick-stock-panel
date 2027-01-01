@@ -164,6 +164,7 @@ export function useQuoteStream(
         _setStatus('connected')
         // Reconnect may have missed a notification; read snapshots without creating work.
         invalidatePrefixes(SSE_INVALIDATE_PREFIXES.filter(p => pagesRef.current?.[p] !== false))
+        void qc.invalidateQueries({ queryKey: QK.holdingWatch, refetchType: refetchType() })
         refreshStrategies()
         void qc.invalidateQueries({ queryKey: QK.dataVersions })
       }
@@ -245,13 +246,16 @@ export function useQuoteStream(
       es.addEventListener('strategy_alert', (e: MessageEvent) => {
         try {
           const data = JSON.parse(e.data)
-            const alerts: StrategyAlertEvent[] = data.alerts || []
-            if (alerts.length > 0) {
-              handleAlerts(alerts)
-              // 实时刷新触发记录列表 + 监控中心徽标
-              qc.invalidateQueries({ queryKey: ['alerts'] })
-              qc.invalidateQueries({ queryKey: ['alerts-total'] })
+          const alerts: StrategyAlertEvent[] = data.alerts || []
+          if (alerts.length > 0) {
+            if (alerts.some(alert => alert.source === 'holding')) {
+              void qc.invalidateQueries({ queryKey: QK.holdingWatch, refetchType: refetchType() })
             }
+            handleAlerts(alerts)
+            // 实时刷新触发记录列表 + 监控中心徽标
+            qc.invalidateQueries({ queryKey: ['alerts'] })
+            qc.invalidateQueries({ queryKey: ['alerts-total'] })
+          }
         } catch {
           // 忽略解析错误
         }
@@ -292,6 +296,7 @@ export function useQuoteStream(
     const onVisibility = () => {
       if (document.visibilityState === 'hidden') return
       void qc.invalidateQueries({ queryKey: QK.dataVersions })
+      void qc.invalidateQueries({ queryKey: QK.holdingWatch })
       invalidatePrefixes(SSE_INVALIDATE_PREFIXES.filter(p => pagesRef.current?.[p] !== false))
       refreshStrategies()
     }

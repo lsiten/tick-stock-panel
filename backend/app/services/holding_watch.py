@@ -414,6 +414,9 @@ class HoldingWatch:
             return
         try:
             alert_store.append_many(self.root, alerts)
+        except Exception as exc:  # noqa: BLE001 — the signal is already reserved independently
+            logger.warning("持仓提醒历史记录写入失败 (%s)", type(exc).__name__)
+        try:
             self.publish(alerts)
         except Exception as exc:  # noqa: BLE001 — local notification failure cannot disable WeCom
             logger.warning("持仓提醒本地发布失败 (%s)", type(exc).__name__)
