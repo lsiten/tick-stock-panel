@@ -125,6 +125,56 @@ def _offline_env(tmp_path, monkeypatch):
     return daily_pipeline, repo, capset, state
 
 
+@pytest.mark.parametrize("latest", [None, date(2026, 12, 30)])
+def test_initial_and_incremental_daily_batch_failures_do_not_publish_complete_results(
+    tmp_path, monkeypatch, latest,
+):
+    from unittest.mock import Mock
+
+    from app.services import pipeline_jobs, preferences
+
+    pipeline, repo, capset, state = _offline_env(tmp_path, monkeypatch)
+    jobs = pipeline_jobs.JobStore(store_dir=tmp_path / "jobs")
+    monkeypatch.setattr(pipeline_jobs, "job_store", jobs)
+    monkeypatch.setattr(preferences, "get_pipeline_pull_a_share", lambda: True)
+    monkeypatch.setattr(pipeline, "cn_today", lambda: date(2026, 12, 31))
+    monkeypatch.setattr(repo, "latest_daily_date", lambda: latest)
+    monkeypatch.setattr(pipeline, "_resolve_universe", lambda *_: ["600001.SH", "000001.SZ"])
+    compute = Mock(side_effect=AssertionError("must not calculate a partial batch"))
+    monkeypatch.setattr(pipeline, "run_pipeline", compute)
+    watch = Mock()
+    app = SimpleNamespace(repo=repo, quote_service=SimpleNamespace(holding_watch=watch))
+    monkeypatch.setattr(pipeline, "_get_app_state", lambda: app)
+    state.knobs["fail"] = ["600001.SH", "600001.SH"]
+
+    def sync(on_progress):
+        return pipeline.run_now(repo, capset, on_progress)
+
+    assert not pipeline._run_tracked(sync, "daily_pipeline")
+    job = jobs.list_recent()[0]
+    assert job["status"] == "failed" and job["stage"] == "sync_daily"
+    assert "1 只" in job["error"] and "600001.SH" not in job["error"]
+    compute.assert_not_called()
+    watch.offer.assert_called_once_with(settled=True)
+
+
+def test_scheduled_daily_timeout_reports_the_stage_without_raw_error_data(tmp_path, monkeypatch):
+    from app.jobs import daily_pipeline
+    from app.services import pipeline_jobs
+
+    jobs = pipeline_jobs.JobStore(store_dir=tmp_path / "jobs")
+    monkeypatch.setattr(pipeline_jobs, "job_store", jobs)
+
+    def sync(on_progress):
+        on_progress("sync_daily", 12, "开始同步")
+        raise TimeoutError("synthetic-private-query")
+
+    assert not daily_pipeline._run_tracked(sync, "daily_pipeline")
+    job = jobs.list_recent()[0]
+    assert job["stage"] == "sync_daily"
+    assert "超时" in job["error"] and "synthetic-private-query" not in job["error"]
+
+
 def test_targeted_repair_passes_defect_symbols_and_selfheals(tmp_path, monkeypatch):
     day = _recent_trading_day_before(TODAY)
     _write_mixed_partition(tmp_path, "kline_daily", day, [

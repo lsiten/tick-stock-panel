@@ -49,6 +49,38 @@ def test_failed_out_omitted_still_works(monkeypatch, repo):
         ["600519.SH"], repo, capset) == 0
 
 
+def test_failed_daily_chunks_still_report_progress_without_logging_request_details(monkeypatch, caplog):
+    from app.services.pipeline_jobs import JobCancelledError
+
+    calls = []
+    client = SimpleNamespace(klines=SimpleNamespace())
+
+    def fail(*args, **kwargs):
+        calls.append(1)
+        raise OSError("synthetic-private-query")
+
+    client.klines.batch = fail
+    monkeypatch.setattr(kline_sync, "get_client", lambda: client)
+    monkeypatch.setattr(kline_sync, "sleep_between_batches", lambda *_: None)
+    monkeypatch.setattr(kline_sync, "_sdk_call_with_deadline", lambda fn: fn())
+    progress, failed = [], []
+    symbols = ["600001.SH", "000001.SZ"]
+    frame = kline_sync.sync_daily_batch(
+        symbols, batch_size=1, failed_out=failed, on_chunk_done=lambda *a: progress.append(a),
+    )
+    assert frame.is_empty() and failed == symbols
+    assert progress == [(1, 2), (2, 2)]
+    assert "synthetic-private-query" not in caplog.text
+
+    def cancel(*_):
+        raise JobCancelledError("test-cancel")
+
+    calls.clear()
+    with pytest.raises(JobCancelledError):
+        kline_sync.sync_daily_batch(symbols, batch_size=1, on_chunk_done=cancel)
+    assert len(calls) == 1
+
+
 @pytest.mark.parametrize("entry", ["sync", "repair"])
 def test_selected_provider_missing_daily_reports_unavailable(monkeypatch, repo, entry):
     monkeypatch.setattr(kline_sync.preferences, "get_daily_data_provider", lambda: "local_feed")

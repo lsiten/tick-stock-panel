@@ -242,19 +242,14 @@ def sync_daily_batch(symbols: list[str],
                 raw = _sdk_call_with_deadline(lambda chunk=chunk: tf.klines.batch(
                     chunk, period="1d", count=count or 250, adjust="none",
                     as_dataframe=False, show_progress=False))
-        except SDKCallTimeoutError as e:
-            logger.warning("batch fetch timed out for %d symbols (chunk %d/%d): %s",
-                           len(chunk), i + 1, len(chunks), e)
+        except Exception as exc:  # noqa: BLE001 — each failed batch is reported to the caller
+            reason = "timed out" if isinstance(exc, TimeoutError) else "failed"
+            logger.warning("batch fetch %s for %d symbols (chunk %d/%d): %s",
+                           reason, len(chunk), i + 1, len(chunks), type(exc).__name__)
             failed_syms.extend(chunk)
             if on_chunk_done:
-                # 心跳: 分块失败也推进进度/取消检查点, 防持续超时的同步
-                # 长时间无上报(reap 误判)且协作取消无边界可退出。
+                # 每个失败的批次都要推进进度，并允许在下一批开始前取消。
                 on_chunk_done(i + 1, len(chunks))
-            continue
-        except Exception as e:  # noqa: BLE001
-            logger.warning("batch fetch failed for %d symbols (chunk %d/%d): %s",
-                           len(chunk), i + 1, len(chunks), e)
-            failed_syms.extend(chunk)
             continue
 
         # False 直转: timestamp(UTC 毫秒) → 北京墙钟 datetime 列,
@@ -270,8 +265,8 @@ def sync_daily_batch(symbols: list[str],
 
     # 部分失败可见化: 聚合一条 WARNING(而非只有逐块 debug/warning), 并回传出参。
     if failed_syms:
-        logger.warning("日K批量同步部分失败: %d/%d 标的未获取, 本轮保持旧数据 (样例: %s)",
-                       len(failed_syms), len(symbols), failed_syms[:10])
+        logger.warning("日K批量同步部分失败: %d/%d 标的未获取, 本轮保持旧数据",
+                       len(failed_syms), len(symbols))
         if failed_out is not None:
             failed_out.extend(failed_syms)
 

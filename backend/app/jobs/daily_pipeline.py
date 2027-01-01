@@ -18,6 +18,7 @@ from datetime import date
 from datetime import date as _date
 from pathlib import Path
 
+import httpx
 import polars as pl
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
@@ -122,6 +123,13 @@ def _prune_stale_price_partitions(
                 shutil.rmtree(enriched_dir / f"date={ds}", ignore_errors=True)
             pruned.append(ds)
     return pruned
+
+
+class IncompleteDailyBatchError(RuntimeError):
+    """A failed provider request is distinct from a successful empty suspension day."""
+
+    def __init__(self, count: int) -> None:
+        super().__init__(f"日K同步有 {count} 只标的拉取失败，已暂停指标更新。请核对日线源后修复缺失区间。")
 
 
 class PipelineStageError(RuntimeError):
@@ -278,6 +286,27 @@ def _run_daily(
     today_exists = latest_daily and latest_daily >= today
     new_daily_days = 0
 
+    def _sync_stock_window(start: _date) -> int:
+        failed: list[str] = []
+
+        def progress(cur: int, tot: int) -> None:
+            emit("sync_daily", 12 + int(33 * cur / tot),
+                 f"日K 批次 {cur}/{tot}", stage_pct=int(100 * cur / tot), skip_log=True)
+
+        written = kline_sync.sync_and_persist_daily_batch(
+            universe, repo, capset,
+            start_date=_dt.combine(start, _dt.min.time()),
+            end_date=_dt.combine(today, _dt.min.time()),
+            on_chunk_done=progress,
+            failed_out=failed,
+        )
+        if failed:
+            # Successful chunks may already be on disk. Do not publish derived values
+            # from the incomplete universe or trigger downstream strategy research.
+            _invalidate("daily")
+            raise IncompleteDailyBatchError(len(set(failed)))
+        return written
+
     # 完整性自愈: 检测最近交易日的盘中快照/缺口 (盘中停机后次日开实时会留下
     # 中午快照, 而下方"今天已有数据→只刷今天"分支会让它永久留存)。
     # 命中 → 本次管道放弃实时覆写分支, 降级为从最早坏日起的范围拉取。
@@ -379,15 +408,7 @@ def _run_daily(
         logger.info("sync_daily: [%s ~ %s] %s", start_date, today,
                     "refresh today" if today_exists else "gap fill")
 
-        def _daily_chunk_progress(cur: int, tot: int) -> None:
-            emit("sync_daily", 12 + int(33 * cur / tot),
-                 f"日K 批次 {cur}/{tot}", stage_pct=int(100 * cur / tot), skip_log=True)
-        written_daily = kline_sync.sync_and_persist_daily_batch(
-            universe, repo, capset,
-            start_date=_dt.combine(start_date, _dt.min.time()),
-            end_date=_dt.combine(today, _dt.min.time()),
-            on_chunk_done=_daily_chunk_progress,
-        )
+        written_daily = _sync_stock_window(start_date)
         gap_days = (today - start_date).days
         new_daily_days = gap_days
         emit("sync_daily", 45, f"日K 完成,覆盖 {gap_days} 天")
@@ -399,15 +420,7 @@ def _run_daily(
         emit("sync_daily", 12, f"获取日K [{start_date} ~ {today}]…")
         logger.info("sync_daily: [%s ~ %s] initial fetch", start_date, today)
 
-        def _daily_chunk_progress(cur: int, tot: int) -> None:
-            emit("sync_daily", 12 + int(33 * cur / tot),
-                 f"日K 批次 {cur}/{tot}", stage_pct=int(100 * cur / tot), skip_log=True)
-        written_daily = kline_sync.sync_and_persist_daily_batch(
-            universe, repo, capset,
-            start_date=_dt.combine(start_date, _dt.min.time()),
-            end_date=_dt.combine(today, _dt.min.time()),
-            on_chunk_done=_daily_chunk_progress,
-        )
+        written_daily = _sync_stock_window(start_date)
         new_daily_days = 365
         emit("sync_daily", 45, "日K 完成")
         logger.info("sync_daily: [%s ~ %s] done", start_date, today)
@@ -1161,8 +1174,12 @@ def _run_tracked(fn, job_label: str) -> bool:
         job_store.fail(job_id, f"scheduled {job_label} skipped: 已有数据任务在运行")
         return False
 
+    current_stage = None
+
     def progress(stage: str, pct: int, msg: str, stage_pct: int | None = None,
                  skip_log: bool = False) -> None:
+        nonlocal current_stage
+        current_stage = stage
         job_store.progress(job_id, stage, pct, msg, stage_pct=stage_pct, skip_log=skip_log)
 
     succeeded = False
@@ -1181,9 +1198,22 @@ def _run_tracked(fn, job_label: str) -> bool:
         # 仅透传已脱敏的名单提示，其他阶段可能含第三方原始异常。
         logger.exception("scheduled %s failed: job_id=%s", job_label, job_id)
         job_store.fail(job_id, exc.instrument_error or f"scheduled {job_label} failed", stage=exc.failed_stage)
-    except Exception:
-        logger.exception("scheduled %s failed: job_id=%s", job_label, job_id)
-        job_store.fail(job_id, f"scheduled {job_label} failed")
+    except Exception as exc:
+        if current_stage == "sync_daily":
+            if isinstance(exc, IncompleteDailyBatchError):
+                message = str(exc)
+            elif isinstance(exc, (TimeoutError, httpx.TimeoutException)):
+                message = "日K同步超时，请检查数据源连接并核对缺失区间。"
+            elif isinstance(exc, kline_sync.DailySourceUnavailableError):
+                message = "日K数据源不可用，请检查日线能力与配置。"
+            else:
+                message = "日K同步未完成，请检查数据源和日线完整性。"
+            logger.warning("scheduled %s failed: job_id=%s stage=sync_daily (%s)",
+                           job_label, job_id, type(exc).__name__)
+        else:
+            logger.exception("scheduled %s failed: job_id=%s", job_label, job_id)
+            message = f"scheduled {job_label} failed"
+        job_store.fail(job_id, message)
     finally:
         release_run_slot(job_id)
     return succeeded
