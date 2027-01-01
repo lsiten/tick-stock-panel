@@ -1,10 +1,11 @@
 """Read installed exchange calendars, with the configured provider as fallback."""
 
 from datetime import date, datetime, timedelta
+from functools import lru_cache
 
 from tivelo_contracts.errors import TiveloError
 from tivelo_market_cn.calendar import CNCalendar
-from tivelo_market_cn.presets import compile_calendar, installed_calendar_presets
+from tivelo_market_cn.presets import CalendarPreset, compile_calendar, installed_calendar_presets
 
 from app.data_providers import custom
 
@@ -19,6 +20,12 @@ def calendar_coverage() -> dict[str, tuple[int, ...]]:
         for item in preset.contents.years:
             years.setdefault(item.venue_id, set()).add(item.year)
     return {venue: tuple(sorted(values)) for venue, values in sorted(years.items())}
+
+
+@lru_cache(maxsize=16)
+def _compiled(preset: CalendarPreset, venue: str, start: date, end: date) -> CNCalendar:
+    """Only cache immutable inputs. The caller still checks each date against its own as_of."""
+    return CNCalendar(compile_calendar(preset, venue_id=venue, start=start, end=end))
 
 
 def session_days(start: date, end: date, as_of: datetime, venues: set[str]) -> tuple[date, ...]:
@@ -37,8 +44,7 @@ def session_days(start: date, end: date, as_of: datetime, venues: set[str]) -> t
                 ):
                     continue
                 try:
-                    compiled = compile_calendar(preset, venue_id=venue, start=left, end=right)
-                    version = CNCalendar(compiled)
+                    version = _compiled(preset, venue, left, right)
                     days.update(
                         day.trading_date for day in version.trading_days(left, right, as_of=as_of)
                     )
