@@ -7,6 +7,7 @@ import logging
 from collections.abc import Callable
 from datetime import datetime
 from enum import StrEnum
+from pathlib import Path
 from threading import Lock
 from typing import Literal
 
@@ -61,11 +62,31 @@ FeishuState = Literal["ready", "unconfigured", "awaiting_chat", "ambiguous"]
 class FeishuDelivery(StrEnum):
     SENT = "飞书已发送"
     PARTIAL = "飞书部分发送，仍有标的待补发"
+    CUTOFF = "飞书未发送，预测当日 09:15 已截止"
     FAILED = "飞书发送失败"
     UNAVAILABLE = "飞书智能体不可用"
     UNCONFIGURED = "飞书智能体未连接"
     AMBIGUOUS = "飞书未能唯一确认接收会话"
     AWAITING_CHAT = "飞书智能体尚未收到私聊消息"
+
+
+def _delivery_window_open(forecast: DailyForecast, at: datetime) -> bool:
+    return at.date() == forecast.date and at.time() < OPEN_CUTOFF
+
+
+def _delivery_run_state(delivery: FeishuDelivery) -> str:
+    return "completed" if delivery == FeishuDelivery.SENT else "partial"
+
+
+def _read_receipt(path: Path) -> dict:
+    data = json.loads(path.read_bytes()) if path.exists() else {}
+    if not isinstance(data, dict):
+        raise ValueError("invalid forecast delivery receipt")
+    for field in ("symbols", "pending"):
+        values = data.get(field, [])
+        if not isinstance(values, list) or any(not isinstance(value, str) for value in values):
+            raise ValueError("invalid forecast delivery receipt")
+    return data
 
 
 def feishu_destination(store: ForecastStore, state: State | None) -> tuple[FeishuState, str | None]:
@@ -99,9 +120,19 @@ def feishu_destination(store: ForecastStore, state: State | None) -> tuple[Feish
 async def send_feishu(
     repo: KlineRepository, store: ForecastStore, forecast: DailyForecast, state: State | None,
 ) -> FeishuDelivery:
+    try:
+        return await _send_feishu(repo, store, forecast, state)
+    except Exception as exc:  # noqa: BLE001 — an unreadable receipt must not trigger a blind retry
+        logger.warning("forecast delivery failed: %s", type(exc).__name__)
+        return FeishuDelivery.FAILED
+
+
+async def _send_feishu(
+    repo: KlineRepository, store: ForecastStore, forecast: DailyForecast, state: State | None,
+) -> FeishuDelivery:
     receipt = f"{forecast.date}.feishu.json"
     receipt_path = store.root / receipt
-    receipt_data = json.loads(receipt_path.read_bytes()) if receipt_path.exists() else {}
+    receipt_data = _read_receipt(receipt_path)
     if ("sent_at" in receipt_data and "symbols" not in receipt_data) or (store.legacy / receipt).exists():
         return FeishuDelivery.SENT
     sent = set(receipt_data.get("symbols", ()))
@@ -128,7 +159,7 @@ async def send_feishu(
     # advances to any newly archived symbols before attempting their delivery.
     store.write(receipt, json.dumps({"symbols": sorted(sent), "pending": sorted(pending)}))
     for batch in (pending, supplement) if supplement else (pending,):
-        if batch is supplement and cn_now().time() >= OPEN_CUTOFF:
+        if batch is supplement and not _delivery_window_open(forecast, cn_now()):
             return FeishuDelivery.PARTIAL
         symbols = sorted(batch)
         key = hashlib.sha256(
@@ -200,15 +231,28 @@ async def _execute_forecast(
         existing is None or bool(set(settings.symbols) - existing.stocks.keys())
     )
     if existing is not None and not needs_generation and not (manual and at.time() >= CLOSE_CUTOFF):
-        if settings.notify_feishu and at.time() < OPEN_CUTOFF:
-            receipt = store.root / f"{existing.date}.feishu.json"
-            delivery_state = json.loads(receipt.read_bytes()) if receipt.exists() else {}
-            if not delivery_state or "pending" in delivery_state or (
-                "symbols" in delivery_state and existing.stocks.keys() - set(delivery_state["symbols"])
-            ):
-                delivery = await send_feishu(repo, store, existing, state)
-                status = "partial" if delivery == FeishuDelivery.PARTIAL else "completed"
-                return record_status(store, "forecast", status, f"已保留原预测 · {delivery}")
+        if settings.notify_feishu and (at.time() < OPEN_CUTOFF or not manual):
+            delivery = None
+            try:
+                receipt = store.root / f"{existing.date}.feishu.json"
+                delivery_state = _read_receipt(receipt)
+                if (store.legacy / receipt.name).exists():
+                    delivery = FeishuDelivery.SENT
+                elif not delivery_state or "pending" in delivery_state or (
+                    "symbols" in delivery_state
+                    and existing.stocks.keys() - set(delivery_state["symbols"])
+                ):
+                    if _delivery_window_open(existing, cn_now()):
+                        delivery = await send_feishu(repo, store, existing, state)
+                    else:
+                        delivery = FeishuDelivery.CUTOFF
+            except Exception as exc:  # noqa: BLE001 — delivery errors cannot discard a saved forecast
+                logger.warning("forecast delivery failed: %s", type(exc).__name__)
+                delivery = FeishuDelivery.FAILED
+            if delivery is not None:
+                return record_status(
+                    store, "forecast", _delivery_run_state(delivery), f"已保留原预测 · {delivery}",
+                )
         return {
             "at": existing.created_at.isoformat(), "state": "completed",
             "message": f"今日已有 {len(existing.stocks)} 条预测，已显示原结果",
@@ -231,13 +275,16 @@ async def _execute_forecast(
     if forecast.skipped:
         message += f"，{len(forecast.skipped)} 只标的数据不足"
     if settings.notify_feishu:
-        try:
-            delivery = await send_feishu(repo, store, forecast, state)
-        except Exception as exc:  # noqa: BLE001 — delivery errors cannot discard a saved forecast
-            logger.warning("forecast delivery failed: %s", type(exc).__name__)
-            delivery = FeishuDelivery.FAILED
+        if _delivery_window_open(forecast, cn_now()):
+            try:
+                delivery = await send_feishu(repo, store, forecast, state)
+            except Exception as exc:  # noqa: BLE001 — delivery errors cannot discard a saved forecast
+                logger.warning("forecast delivery failed: %s", type(exc).__name__)
+                delivery = FeishuDelivery.FAILED
+        else:
+            delivery = FeishuDelivery.CUTOFF
         message += f" · {delivery}"
-    return record_status(store, "forecast", "partial" if delivery == FeishuDelivery.PARTIAL else "completed", message)
+    return record_status(store, "forecast", _delivery_run_state(delivery), message)
 
 
 async def _preview(
