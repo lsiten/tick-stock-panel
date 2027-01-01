@@ -140,3 +140,43 @@ it('pauses without replacing the confirmed trade record', async () => {
   expect(element.textContent).toContain('已暂停')
   expect(element.textContent).toContain('700 股')
 })
+
+const live: HoldingReport = {
+  ...report, final: false,
+  rows: [{ ...report.rows[0], action: 'restore', reason: '可考虑接回 100 股', suggested: 100,
+    at: '2026-07-31T10:00:00+08:00' }],
+}
+
+it.each([
+  ['stale', '报价已过期'],
+  ['paused', '行情暂停'],
+  ['offline', '行情不可用'],
+  ['closed', '非交易时段'],
+] as const)('does not present an old intraday recommendation as live while %s', async (state, label) => {
+  await render({ ...status, report: live, feed: { state, valid_for_ms: null } })
+  expect(element.textContent).toContain(label)
+  expect(element.textContent).not.toContain('可考虑接回')
+  expect(element.textContent).toContain('700 股')
+  expect(button('预览收盘').disabled).toBe(false)
+})
+
+it('expires before the next refresh without saving or sending a notification', async () => {
+  const save = vi.spyOn(api, 'holdingSave')
+  await render({ ...status, report: live, feed: { state: 'live', valid_for_ms: 2000 } })
+  expect(element.textContent).toContain('可考虑接回 100 股')
+  const cached = client.getQueryData<HoldingStatus>(['holding-watch'])!
+  await act(async () => {
+    client.setQueryData(['holding-watch'], { ...cached, feed: { state: 'live', valid_for_ms: 1 } })
+  })
+  await settle()
+  expect(element.textContent).toContain('报价已过期')
+  expect(element.textContent).not.toContain('可考虑接回')
+  expect(save).not.toHaveBeenCalled()
+})
+
+it('keeps a verified close visible while the market is closed', async () => {
+  await render({ ...status, report, feed: { state: 'closed', valid_for_ms: null } })
+  expect(element.textContent).toContain('非交易时段')
+  expect(element.textContent).toContain('2026-07-31 收盘')
+  expect(element.textContent).toContain('下个交易日观察位')
+})

@@ -782,20 +782,26 @@ class QuoteService:
             result[asset].add(symbol)
         return result
 
-    def status(self) -> dict:
-        """返回行情服务状态。"""
-        age = (time.perf_counter() - self._fetch_time) * 1000 if self._fetch_time else -1
+    def feed_status(self) -> dict:
+        """持仓状态查询只看本机行情开关与能力，不主动探测交易日。"""
         mode = self.realtime_mode()
-        phase = self._market_phase()
-        final_key = self._final_sync_key(phase)
-        final_done = bool(final_key and final_key in self._final_sync_done)
-        final_failed = self._final_sync_failed.get(final_key) if final_key else None
         return {
             "enabled": self._enabled,
             "running": self._running,
             "paused": self._paused,
             "mode": mode,
             "realtime_allowed": mode != "none",
+        }
+
+    def status(self) -> dict:
+        """返回行情服务状态。"""
+        age = (time.perf_counter() - self._fetch_time) * 1000 if self._fetch_time else -1
+        phase = self._market_phase()
+        final_key = self._final_sync_key(phase)
+        final_done = bool(final_key and final_key in self._final_sync_done)
+        final_failed = self._final_sync_failed.get(final_key) if final_key else None
+        return {
+            **self.feed_status(),
             "interval_s": self._interval,
             "symbol_count": self._symbol_count,
             "index_symbol_count": self._index_symbol_count,

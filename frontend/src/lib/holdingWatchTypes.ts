@@ -74,6 +74,10 @@ export interface HoldingStatus {
   eligible: HoldingLeg[]
   channel: string
   realtime: boolean
+  feed?: {
+    state: 'disabled' | 'offline' | 'paused' | 'closed' | 'waiting' | 'live' | 'partial' | 'stale'
+    valid_for_ms: number | null
+  }
   report: HoldingReport | null
   issue: string
   delivery: { at: string; status: 'accepted' | 'unconfirmed' | 'blocked' } | null

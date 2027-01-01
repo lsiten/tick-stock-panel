@@ -44,7 +44,7 @@ export function HoldingSnapshot({ data, plan, names, preview = false }: {
           {!data.final && row.at && <div className="text-xs text-secondary">报价 {row.at.slice(11, 19)}</div>}
         </div>
         <div className="min-w-0">
-          <div className={`text-sm leading-relaxed ${['warning','reduce','risk','unavailable'].includes(row.action) ? 'font-medium text-warning' : 'text-foreground'}`}>{row.reason}</div>
+          <div className={`text-sm leading-relaxed ${['warning','reduce','risk','unavailable'].includes(row.action) ? 'font-medium text-amber-800 dark:text-amber-300' : 'text-foreground'}`}>{row.reason}</div>
           {row.support != null && <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1 text-xs leading-relaxed text-secondary">
             <span>{data.final ? '下个交易日' : '今日'}观察位 {yuan(row.next_support ?? row.support)}</span>
             <span>分时均价 {yuan(row.vwap)}</span>

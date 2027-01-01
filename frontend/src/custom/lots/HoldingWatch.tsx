@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Activity, Settings2 } from 'lucide-react'
 import { Button, ErrorNotice, LoadingLines } from '@/custom/tivelo/ui'
@@ -10,6 +10,28 @@ import { HoldingEditor } from './HoldingEditor'
 
 type Names = Record<string, string>
 const receipt = { accepted: '接口已接收', blocked: '渠道变化，已阻止投递', unconfirmed: '未确认接收，请查群消息' }
+const feedLabels = {
+  live: '监控中', waiting: '等待报价', stale: '报价已过期', partial: '部分报价缺失',
+  disabled: '行情关闭', offline: '行情不可用', paused: '行情暂停', closed: '非交易时段',
+}
+const feedWarnings: Partial<Record<keyof typeof feedLabels, string>> = {
+  disabled: '实时行情已关闭，盘中不会推送。请在行情设置中启用。',
+  offline: '行情服务未运行或数据源不可用，请检查行情设置。',
+  paused: '行情服务暂时暂停，恢复后再核对盘中信号。',
+  stale: '已隐藏过期的盘中建议。请等待新报价后再判断。',
+  partial: '仅显示已核验的个股信息，组合测算和接回建议暂缓。',
+}
+
+function useQuoteExpiry(updatedAt: number, validFor?: number | null) {
+  const deadline = validFor == null ? null : updatedAt + validFor
+  const [expiredAt, setExpiredAt] = useState<number>()
+  useEffect(() => {
+    if (deadline == null) return
+    const timer = window.setTimeout(() => setExpiredAt(deadline), Math.max(0, deadline - Date.now()))
+    return () => window.clearTimeout(timer)
+  }, [deadline])
+  return deadline != null && (deadline === expiredAt || Date.now() >= deadline)
+}
 
 export function HoldingWatch({ names }: { names: Names }) {
   const client = useQueryClient()
@@ -31,19 +53,24 @@ export function HoldingWatch({ names }: { names: Names }) {
     onSuccess: apply,
   })
   const s = status.data
+  const expired = useQuoteExpiry(status.dataUpdatedAt, s?.feed?.valid_for_ms)
   if (!s) return status.isError
     ? <ErrorNotice error="持仓分析暂不可用，原始批次仍可使用。"><Button onClick={() => status.refetch()}>重试</Button></ErrorNotice>
     : <LoadingLines label="正在读取持仓分析" />
   const plan = s.plan
   const current = preview.variables?.revision === s.revision ? preview.data : null
-  const report = current ?? s.report
-  const active = plan?.enabled && s.realtime && !s.issue
+  const feed = !s.realtime ? 'disabled' : expired ? 'stale' : s.feed?.state ?? 'waiting'
+  const failed = status.isError || !!s.issue
+  const active = plan?.enabled && !failed && (feed === 'live' || feed === 'partial')
+  const report = current ?? (s.report?.final || active ? s.report : null)
+  const label = !plan ? '未设置' : !plan.enabled ? '已暂停' : failed ? '待检查' : feedLabels[feed]
+  const warning = plan?.enabled && !failed && feedWarnings[feed]
   return <section className="min-w-0 space-y-3 rounded-card border border-border bg-surface p-4" aria-label="组合监控">
     <div className="flex flex-wrap items-center justify-between gap-2">
       <div className="flex flex-wrap items-center gap-2">
         <Activity aria-hidden="true" className="h-4 w-4 text-accent" />
         <h2 className="text-sm font-semibold">组合监控</h2>
-        <span className={`text-xs ${active ? 'text-accent' : 'text-secondary'}`}>{!plan ? '未设置' : !plan.enabled ? '已暂停' : active ? '已开启' : '待检查'}</span>
+        <span role="status" className={`text-xs ${active && feed === 'live' ? 'text-blue-700 dark:text-blue-300' : 'text-secondary'}`}>{label}</span>
         {plan?.enabled && <span className="text-xs text-secondary">{plan.wecom ? '应用内与企业微信' : '仅应用内'}</span>}
       </div>
       <div className="flex flex-wrap gap-2">
@@ -60,17 +87,19 @@ export function HoldingWatch({ names }: { names: Names }) {
     </div>
     {s.issue && <ErrorNotice error={s.issue} />}
     {pause.isError && <ErrorNotice error={pause.error} />}
-    {status.isError && <ErrorNotice error="刷新失败，以下为上次结果。"><Button onClick={() => status.refetch()}>重试</Button></ErrorNotice>}
-    {plan?.enabled && !s.realtime && <p role="alert" className="text-sm text-warning">实时行情已关闭，盘中不会推送。请在行情设置中启用。</p>}
+    {status.isError && <ErrorNotice error="刷新失败，已隐藏上次盘中建议。"><Button onClick={() => status.refetch()}>重试</Button></ErrorNotice>}
+    {warning && <p role="alert" className="text-sm text-amber-800 dark:text-amber-300">{warning}</p>}
     {preview.isError && <ErrorNotice error={preview.error} />}
     {plan && report ? <HoldingSnapshot data={report} plan={plan} names={names} preview={!!current} /> :
       <div className="space-y-2 text-sm leading-relaxed text-secondary">
         {plan && <div className="flex flex-wrap gap-x-5 gap-y-1 font-medium text-foreground">
           {plan.positions.map(p => <span key={p.symbol}>{names[p.symbol] ?? p.symbol} · {p.fills.reduce((n, f) => n + (f.side === 'sell' ? -f.qty : f.qty), p.qty).toLocaleString()} 股</span>)}
         </div>}
-        <p>{!s.eligible.length ? '先登记带数量的沪深主板或创业板批次。' : !plan
+        {!warning && !failed && <p>{!s.eligible.length ? '先登记带数量的沪深主板或创业板批次。' : !plan
           ? '按实际成交核算回本差额。盘中提示破位风险，收盘复核减仓，已减仓后再评估接回。'
-          : plan.enabled ? '等待下一轮有效行情，可先预览最近一次收盘。' : '计划已保存，启用前不会发送动态提醒。'}</p>
+          : !plan.enabled ? '计划已保存，启用前不会发送动态提醒。'
+          : feed === 'closed' ? '当前不判断盘中信号，可预览最近一次收盘。'
+          : '等待下一轮有效行情，可先预览最近一次收盘。'}</p>}
       </div>}
     <div className="flex flex-wrap justify-between gap-x-4 gap-y-1 border-t border-border/70 pt-3 text-xs text-secondary">
       <span>{plan && `基准日 ${plan.baseline_date} · 回本后目标 ${plan.target_pct}% · `}仅提醒，不下单。请在成交后登记。</span>

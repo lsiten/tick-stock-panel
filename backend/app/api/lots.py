@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 
 from app.forecasting.calendar import CalendarUnavailableError
 from app.market_time import cn_now
+from app.services.holding_status import holding_status
 from app.services.holding_watch import HoldingWatch, WatchConflictError
 from app.strategy import lots as lots_domain
 from app.strategy import monitor_rules
@@ -120,8 +121,10 @@ def _watch(request: Request) -> HoldingWatch:
 
 @router.get("/watch")
 def watch_status(request: Request):
-    return {**_watch(request).status(),
-            "realtime": request.app.state.quote_service.status()["enabled"]}
+    status = _watch(request).status()
+    service = request.app.state.quote_service
+    feed = service.feed_status() if hasattr(service, "feed_status") else service.status()
+    return holding_status(status, feed, cn_now())
 
 
 @router.put("/watch")
