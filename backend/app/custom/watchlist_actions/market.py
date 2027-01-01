@@ -15,6 +15,7 @@ from tivelo_data.legacy.repository_state import EnrichedGenerationUnavailableErr
 from app.forecasting.calendar import next_session, previous_session
 from app.forecasting.models import predict
 from app.forecasting.service import VENUES, allowed_symbols
+from app.services.trading_day import is_scheduled_closure
 from app.strategy import paper
 from app.tickflow.repository import KlineRepository
 
@@ -37,7 +38,7 @@ def planning_dates(at: datetime, symbols: tuple[str, ...]) -> tuple[date, date]:
     execution, signal = next_session(at, venues)
     if signal == at.date() and at.time() < time(15, 35):
         raise StudyUnavailableError("等待今日收盘及日线同步，15:35 后可生成下一份清单")
-    if signal < at.date() and at.weekday() < 5 and at.time() < time(15, 35):
+    if signal < at.date() and not is_scheduled_closure(at) and at.time() < time(15, 35):
         raise StudyUnavailableError("当日开盘委托窗口已关闭，等待盘后生成新清单")
     return signal, execution
 

@@ -10,6 +10,7 @@ from app.api.auth import require_management
 from app.config import settings
 from app.custom.watchlist_actions import execution, routes, service
 from app.custom.watchlist_actions.decisions import Account, Market, Quote, prioritize
+from app.custom.watchlist_actions.market import StudyUnavailableError, planning_dates
 from app.custom.watchlist_actions.models import Decision
 from app.market_time import CN_TZ
 from app.services import watchlist
@@ -21,6 +22,22 @@ SESSION = date(2026, 11, 30)
 FOLLOWING = date(2026, 12, 1)
 RISING = "600309.SH"
 FALLING = "000001.SZ"
+
+
+@pytest.mark.parametrize("day", [1, 2, 3])
+def test_holiday_preview_uses_the_next_real_open_even_during_weekday_market_hours(day):
+    at = datetime(2027, 1, day, 10, tzinfo=CN_TZ)
+    assert planning_dates(at, (RISING, FALLING)) == (date(2026, 12, 31), date(2027, 1, 4))
+
+
+def test_actual_opening_cutoff_still_applies_after_the_holiday():
+    at = datetime(2027, 1, 4, 9, 14, tzinfo=CN_TZ)
+    assert planning_dates(at, (RISING, FALLING)) == (date(2026, 12, 31), at.date())
+    with pytest.raises(StudyUnavailableError, match="等待今日收盘"):
+        planning_dates(at.replace(minute=15), (RISING, FALLING))
+    assert planning_dates(at.replace(hour=15, minute=35), (RISING, FALLING)) == (
+        at.date(), date(2027, 1, 5),
+    )
 
 
 def bars(symbol: str, stop: date, direction: float) -> pl.DataFrame:
