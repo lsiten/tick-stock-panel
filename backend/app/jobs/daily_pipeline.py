@@ -29,7 +29,7 @@ from app.indicators.pipeline import filter_halt_days, run_pipeline
 from app.market_time import CN_TZ, cn_now, cn_today
 from app.parquet import parquet_glob
 from app.repository import KlineRepository
-from app.services import etf_adjustment, index_sync, instrument_sync, kline_sync
+from app.services import etf_adjustment, index_sync, instrument_sync, kline_sync, trading_day
 from app.services import preferences as _prefs
 from app.tickflow.pools import get_pool
 
@@ -1501,11 +1501,24 @@ def _scheduled_etf_adjustment_repair(repo: KlineRepository, capset: CapabilitySe
         atomic_write_text(marker, stamp)
 
 
+class StockSyncTrigger(CronTrigger):
+    """盘前名单与盘后管道共用，下一次执行时间直接跳过已公告的休市日。"""
+
+    def __init__(self, *, hour: int, minute: int):
+        super().__init__(day_of_week="mon-fri", hour=hour, minute=minute, timezone="Asia/Shanghai")
+
+    def get_next_fire_time(self, previous_fire_time, now):
+        candidate = super().get_next_fire_time(previous_fire_time, now)
+        while candidate is not None and trading_day.is_scheduled_closure(candidate):
+            candidate = super().get_next_fire_time(candidate, candidate)
+        return candidate
+
+
 def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOScheduler:
     """启动调度器。
 
-    工作日 09:10 — 同步个股维表
-    工作日 HH:MM — 盘后管道（时间由用户偏好决定，默认 15:35）
+    交易日 09:10 — 同步个股维表
+    交易日 HH:MM — 盘后管道（时间由用户偏好决定，默认 15:35）
     """
     from datetime import timedelta
 
@@ -1561,9 +1574,7 @@ def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOSche
 
     scheduler.add_job(
         lambda: _run_tracked(_instruments_task, "instruments_sync"),
-        trigger=CronTrigger(day_of_week="mon-fri",
-                            hour=inst_sched["hour"], minute=inst_sched["minute"],
-                            timezone="Asia/Shanghai"),
+        trigger=StockSyncTrigger(hour=inst_sched["hour"], minute=inst_sched["minute"]),
         id="pre_market_instruments",
         misfire_grace_time=1800,
         replace_existing=True,
@@ -1595,9 +1606,7 @@ def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOSche
 
     scheduler.add_job(
         lambda: _scheduled_pipeline_task(_pipeline_then_refresh),
-        trigger=CronTrigger(day_of_week="mon-fri",
-                            hour=sched["hour"], minute=sched["minute"],
-                            timezone="Asia/Shanghai"),
+        trigger=StockSyncTrigger(hour=sched["hour"], minute=sched["minute"]),
         id="daily_pipeline",
         misfire_grace_time=3600,
         replace_existing=True,

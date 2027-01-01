@@ -92,7 +92,8 @@ def announced_weekday_closures() -> frozenset[date]:
     return frozenset(closures)
 
 
-def _scheduled_closure(now: datetime) -> bool:
+def is_scheduled_closure(now: datetime) -> bool:
+    """按北京时间检查已知休市日。只读本机公告，未知日期仍交给运行时核验。"""
     if now.weekday() >= 5:
         return True
     try:
@@ -105,7 +106,7 @@ def _scheduled_closure(now: datetime) -> bool:
 def cached_verdict(now: datetime | None = None) -> bool | None:
     """Read the current day's verdict without starting network work in API readers."""
     now = now or cn_now()
-    if _scheduled_closure(now):
+    if is_scheduled_closure(now):
         return False
     with _CACHE_LOCK:
         if _CACHE.day == now.date() and time.monotonic() - _CACHE.probed_at < _ttl_of(_CACHE.verdict):
@@ -173,7 +174,7 @@ def is_trading_day(now: datetime | None = None) -> bool | None:
     结论按 TTL 缓存。线程安全: 实时行情与分钟增量两个线程共用。
     """
     now = now or cn_now()
-    if _scheduled_closure(now):
+    if is_scheduled_closure(now):
         return False
 
     with _CACHE_LOCK:

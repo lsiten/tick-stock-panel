@@ -2310,23 +2310,18 @@ class PipelineScheduleIn(BaseModel):
 @router.put("/preferences/pipeline-schedule")
 def update_pipeline_schedule(req: PipelineScheduleIn, request: Request) -> dict:
     """保存盘后管道调度时间并立即 reschedule。"""
+    from app.jobs.daily_pipeline import StockSyncTrigger
     from app.services import preferences
+
     sched = preferences.set_pipeline_schedule(req.hour, req.minute)
 
-    # 动态 reschedule
-    from apscheduler.triggers.cron import CronTrigger
     scheduler = getattr(request.app.state, "scheduler", None)
     if scheduler:
         scheduler.reschedule_job(
             "daily_pipeline",
-            trigger=CronTrigger(
-                day_of_week="mon-fri",
-                hour=sched["hour"],
-                minute=sched["minute"],
-                timezone="Asia/Shanghai",
-            ),
+            trigger=StockSyncTrigger(hour=sched["hour"], minute=sched["minute"]),
         )
-        logger.info("pipeline rescheduled to %02d:%02d mon-fri", sched["hour"], sched["minute"])
+        logger.info("pipeline rescheduled to %02d:%02d on trading days", sched["hour"], sched["minute"])
 
     return sched
 
@@ -2334,22 +2329,18 @@ def update_pipeline_schedule(req: PipelineScheduleIn, request: Request) -> dict:
 @router.put("/preferences/instruments-schedule")
 def update_instruments_schedule(req: PipelineScheduleIn, request: Request) -> dict:
     """保存盘前标的维表调度时间并立即 reschedule。"""
+    from app.jobs.daily_pipeline import StockSyncTrigger
     from app.services import preferences
+
     sched = preferences.set_instruments_schedule(req.hour, req.minute)
 
-    from apscheduler.triggers.cron import CronTrigger
     scheduler = getattr(request.app.state, "scheduler", None)
     if scheduler:
         scheduler.reschedule_job(
             "pre_market_instruments",
-            trigger=CronTrigger(
-                day_of_week="mon-fri",
-                hour=sched["hour"],
-                minute=sched["minute"],
-                timezone="Asia/Shanghai",
-            ),
+            trigger=StockSyncTrigger(hour=sched["hour"], minute=sched["minute"]),
         )
-        return sched
+    return sched
 
 
 class EnrichedBatchSizeIn(BaseModel):
