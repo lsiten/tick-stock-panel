@@ -23,6 +23,7 @@
 | 让 AI 生成和迭代策略 | [策略写法](./strategy.md) · [迭代、台账与验证](./strategy-iteration.md) |
 | 让 AI 改源码、接入插槽或注册后端能力 | [AI 开发入口](../AGENTS.md) · [二次开发与任务模板](./secondary-development.md) · [贡献指南](../CONTRIBUTING.md) |
 | 评估依赖更新、Python 新版本和回测结果变化 | [依赖升级与回测验收](./dependency-upgrades.md) |
+| 核对持仓、行情与通知的改进项和验收方法 | [系统检查与开发清单（2027 年 1 月）](./system-review-2027-01.md) |
 
 ## 扩展契约与示例
 
